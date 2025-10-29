@@ -1,0 +1,157 @@
+   0.425810300s  INFO prepare_target{force=false package_id=client v0.1.0 (C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client) target="client"}: cargo::core::compiler::fingerprint: fingerprint error for client v0.1.0 (C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client)/Check { test: false }/TargetInner { name: "client", doc: true, ..: with_path("C:\\Users\\franc\\Documents\\polito\\1\\2° semestre\\Rust\\progetto\\progetto-remote-fs\\client\\src\\main.rs", Edition2021) }
+   0.425905800s  INFO prepare_target{force=false package_id=client v0.1.0 (C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client) target="client"}: cargo::core::compiler::fingerprint:     err: failed to read `C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client\target\debug\.fingerprint\client-e2e46e321a990e59\bin-client`
+
+Caused by:
+    Impossibile trovare il file specificato. (os error 2)
+
+Stack backtrace:
+   0: git_midx_writer_dump
+   1: git_midx_writer_dump
+   2: git_midx_writer_dump
+   3: git_midx_writer_dump
+   4: git_filter_source_repo
+   5: git_filter_source_path
+   6: git_filter_source_path
+   7: git_filter_source_path
+   8: git_filter_source_path
+   9: git_filter_source_repo
+  10: git_filter_source_repo
+  11: git_filter_source_repo
+  12: git_filter_source_repo
+  13: git_filter_source_repo
+  14: <unknown>
+  15: <unknown>
+  16: git_midx_writer_dump
+  17: git_filter_source_repo
+  18: git_midx_writer_dump
+  19: BaseThreadInitThunk
+  20: RtlUserThreadStart
+   0.443577800s  INFO prepare_target{force=false package_id=fuser v0.16.0 target="fuser"}: cargo::core::compiler::fingerprint: fingerprint error for fuser v0.16.0/Check { test: false }/TargetInner { ..: lib_target("fuser", ["lib"], "C:\\Users\\franc\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\fuser-0.16.0\\src\\lib.rs", Edition2024) }
+   0.443629800s  INFO prepare_target{force=false package_id=fuser v0.16.0 target="fuser"}: cargo::core::compiler::fingerprint:     err: failed to read `C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client\target\debug\.fingerprint\fuser-d6512f972adb0795\lib-fuser`
+
+Caused by:
+    Impossibile trovare il file specificato. (os error 2)
+
+Stack backtrace:
+   0: git_midx_writer_dump
+   1: git_midx_writer_dump
+   2: git_midx_writer_dump
+   3: git_midx_writer_dump
+   4: git_filter_source_repo
+   5: git_filter_source_path
+   6: git_filter_source_path
+   7: git_filter_source_path
+   8: git_filter_source_path
+   9: git_filter_source_path
+  10: git_filter_source_repo
+  11: git_filter_source_repo
+  12: git_filter_source_repo
+  13: git_filter_source_repo
+  14: git_filter_source_repo
+  15: <unknown>
+  16: <unknown>
+  17: git_midx_writer_dump
+  18: git_filter_source_repo
+  19: git_midx_writer_dump
+  20: BaseThreadInitThunk
+  21: RtlUserThreadStart
+   0.444748500s  INFO prepare_target{force=false package_id=fuser v0.16.0 target="build-script-build"}: cargo::core::compiler::fingerprint: fingerprint error for fuser v0.16.0/RunCustomBuild/TargetInner { ..: custom_build_target("build-script-build", "C:\\Users\\franc\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\fuser-0.16.0\\build.rs", Edition2024) }
+   0.444843100s  INFO prepare_target{force=false package_id=fuser v0.16.0 target="build-script-build"}: cargo::core::compiler::fingerprint:     err: failed to read `C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client\target\debug\.fingerprint\fuser-70dd0a551d42dfd5\run-build-script-build-script-build`
+
+Caused by:
+    Impossibile trovare il file specificato. (os error 2)
+
+Stack backtrace:
+   0: git_midx_writer_dump
+   1: git_midx_writer_dump
+   2: git_midx_writer_dump
+   3: git_midx_writer_dump
+   4: git_filter_source_repo
+   5: git_filter_source_path
+   6: git_filter_source_repo
+   7: git_filter_source_path
+   8: git_filter_source_path
+   9: git_filter_source_path
+  10: git_filter_source_path
+  11: git_filter_source_path
+  12: git_filter_source_repo
+  13: git_filter_source_repo
+  14: git_filter_source_repo
+  15: git_filter_source_repo
+  16: git_filter_source_repo
+  17: <unknown>
+  18: <unknown>
+  19: git_midx_writer_dump
+  20: git_filter_source_repo
+  21: git_midx_writer_dump
+  22: BaseThreadInitThunk
+  23: RtlUserThreadStart
+   0.496491900s  INFO prepare_target{force=false package_id=client v0.1.0 (C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client) target="client"}: cargo::core::compiler::fingerprint: fingerprint error for client v0.1.0 (C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client)/Check { test: true }/TargetInner { name: "client", doc: true, ..: with_path("C:\\Users\\franc\\Documents\\polito\\1\\2° semestre\\Rust\\progetto\\progetto-remote-fs\\client\\src\\main.rs", Edition2021) }
+   0.496608900s  INFO prepare_target{force=false package_id=client v0.1.0 (C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client) target="client"}: cargo::core::compiler::fingerprint:     err: failed to read `C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client\target\debug\.fingerprint\client-26a003ee73c65dd6\test-bin-client`
+
+Caused by:
+    Impossibile trovare il file specificato. (os error 2)
+
+Stack backtrace:
+   0: git_midx_writer_dump
+   1: git_midx_writer_dump
+   2: git_midx_writer_dump
+   3: git_midx_writer_dump
+   4: git_filter_source_repo
+   5: git_filter_source_path
+   6: git_filter_source_path
+   7: git_filter_source_path
+   8: git_filter_source_path
+   9: git_filter_source_repo
+  10: git_filter_source_repo
+  11: git_filter_source_repo
+  12: git_filter_source_repo
+  13: git_filter_source_repo
+  14: <unknown>
+  15: <unknown>
+  16: git_midx_writer_dump
+  17: git_filter_source_repo
+  18: git_midx_writer_dump
+  19: BaseThreadInitThunk
+  20: RtlUserThreadStart
+   Compiling fuser v0.16.0
+error: failed to run custom build command for `fuser v0.16.0`
+note: To improve backtraces for build dependencies, set the CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=true environment variable to enable debug information generation.
+
+Caused by:
+  process didn't exit successfully: `C:\Users\franc\Documents\polito\1\2° semestre\Rust\progetto\progetto-remote-fs\client\target\debug\build\fuser-f67cc4a1ab8a8a67\build-script-build` (exit code: 101)
+  --- stdout
+  cargo:rustc-check-cfg=cfg(fuser_mount_impl, values("pure-rust", "libfuse2", "libfuse3"))
+
+  --- stderr
+
+  thread 'main' panicked at C:\Users\franc\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\fuser-0.16.0\build.rs:9:5:
+  not implemented: Building without libfuse is only supported on Linux
+  stack backtrace:
+     0: std::panicking::begin_panic_handler
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\std\src\panicking.rs:695
+     1: core::panicking::panic_fmt
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\core\src\panicking.rs:75
+     2: std::rt::lang_start
+     3: std::rt::lang_start
+     4: std::rt::lang_start
+     5: std::rt::lang_start
+     6: std::rt::lang_start_internal::closure$0
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\std\src\rt.rs:168
+     7: std::panicking::try::do_call
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\std\src\panicking.rs:587
+     8: std::panicking::try
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\std\src\panicking.rs:550
+     9: std::panic::catch_unwind
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\std\src\panic.rs:358
+    10: std::rt::lang_start_internal
+               at /rustc/05f9846f893b09a1be1fc8560e33fc3c815cfecb/library\std\src\rt.rs:164
+    11: std::rt::lang_start
+    12: main
+    13: invoke_main
+               at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:78
+    14: __scrt_common_main_seh
+               at D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:288
+    15: BaseThreadInitThunk
+    16: RtlUserThreadStart
+  note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.

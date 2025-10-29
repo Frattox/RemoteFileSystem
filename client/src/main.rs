@@ -1,209 +1,218 @@
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, 
     ReplyData, ReplyDirectory, ReplyEntry, Request, ReplyOpen,
-    TimeOrNow, ReplyWrite
+    TimeOrNow, ReplyWrite, ReplyEmpty, ReplyCreate,
 };
-use fuser::ReplyCreate;
-use libc::ENOENT;
 use reqwest::blocking::Client;
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use std::convert::TryInto;
+use std::borrow::Cow;
 
 use std::fs;
 use ctrlc;
 use std::process::Command;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, Mutex};
+use libc::{EIO, ENOENT, EEXIST, ENOTEMPTY}; 
+use serde::Deserialize;
 
+// Strutture per la comunicazione (semplificate)
 #[derive(Debug, Deserialize)]
-struct FileList(Vec<String>);
+struct FileList(Vec<String>); 
 
+// Struttura del Filesystem
 struct RemoteFS {
     client: Client,
     base_url: String,
-    ino_map: HashMap<String, u64>, // nome file -> inode
+    
+    // Mappe per la gerarchia
+    ino_to_path: HashMap<u64, PathBuf>, 
+    path_to_ino: HashMap<PathBuf, u64>, 
+    
     next_ino: u64,
-    open_flags: Mutex<HashMap<u64, i32>>, // inode -> flags aperti
+    open_flags: Mutex<HashMap<u64, i32>>, 
 }
 
 impl RemoteFS {
     fn new(base_url: &str) -> Self {
-        Self {
+        let mut fs = Self {
             client: Client::new(),
             base_url: base_url.to_string(),
-            ino_map: HashMap::new(),
-            next_ino: 2, // 1 = radice
+            ino_to_path: HashMap::new(),
+            path_to_ino: HashMap::new(),
+            next_ino: 2, 
             open_flags: Mutex::new(HashMap::new()),
-        }
+        };
+        // Inode 1 è sempre la root, rappresentata da PathBuf::from("")
+        fs.ino_to_path.insert(1, PathBuf::from("")); 
+        fs.path_to_ino.insert(PathBuf::from(""), 1);
+        fs
     }
 
-    fn get_ino(&mut self, name: &str) -> u64 {
-        if let Some(&ino) = self.ino_map.get(name) {
+    // Metodo per trovare/creare inode in base al percorso completo
+    fn get_ino_for_path(&mut self, path: &Path) -> u64 {
+        if let Some(&ino) = self.path_to_ino.get(path) {
             ino
         } else {
             let ino = self.next_ino;
             self.next_ino += 1;
-            self.ino_map.insert(name.to_string(), ino);
+            
+            self.path_to_ino.insert(path.to_path_buf(), ino);
+            self.ino_to_path.insert(ino, path.to_path_buf());
             ino
         }
     }
 
-    fn get_attr_for_ino(&self, ino: u64) -> FileAttr {
-        if ino == 1 {
-            FileAttr {
-                ino,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::now(),
-                mtime: SystemTime::now(),
-                ctime: SystemTime::now(),
-                crtime: SystemTime::now(),
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                uid: 1000,
-                gid: 1000,
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
-            }
-        } else {
-            let size = self
-                .get_name_by_ino(ino)
-                .and_then(|name| {
-                    self.client
-                        .get(format!("{}/files/{}", self.base_url, name))
-                        .send()
-                        .ok()
-                        .and_then(|r| r.bytes().ok())
-                        .map(|b| b.len() as u64)
-                })
-                .unwrap_or(1024);
-
-            FileAttr {
-                ino,
-                size,
-                blocks: 1,
-                atime: SystemTime::now(),
-                mtime: SystemTime::now(),
-                ctime: SystemTime::now(),
-                crtime: SystemTime::now(),
-                kind: FileType::RegularFile,
-                perm: 0o666,
-                nlink: 1,
-                uid: 1000,
-                gid: 1000,
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
-            }
+    fn get_path_by_ino(&self, ino: u64) -> Option<&Path> {
+        self.ino_to_path.get(&ino).map(|p| p.as_path())
+    }
+    
+    fn remove_entry_by_path(&mut self, path: &Path) {
+        if let Some(ino) = self.path_to_ino.remove(path) {
+            self.ino_to_path.remove(&ino);
         }
     }
-
-    fn get_name_by_ino(&self, ino: u64) -> Option<String> {
-        self.ino_map.iter().find(|(_, &v)| v == ino).map(|(k, _)| k.clone())
+    
+    // Helper che usa HEAD per ottenere attributi corretti (Performance!)
+    fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
+        if ino == 1 {
+            return Ok(FileAttr {
+                ino, size: 0, blocks: 0, kind: FileType::Directory, perm: 0o755, nlink: 2,
+                atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(), 
+                uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
+            });
+        }
+        
+        let url = format!("{}/files/{}", self.base_url, path.to_string_lossy());
+        
+        // USIAMO HEAD per la performance!
+        let resp = self.client.head(&url).send()?;
+        
+        if resp.status().is_success() {
+            let size = resp.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            
+            // Tentativo di capire se è Directory o File in base all'esistenza
+            let kind = if path.extension().is_none() && path.file_name().is_some() {
+                 FileType::Directory // Potrebbe essere una directory se non ha estensione
+            } else { 
+                FileType::RegularFile 
+            };
+            
+            Ok(FileAttr {
+                ino, size, blocks: (size + 511) / 512, 
+                kind: kind, perm: if kind == FileType::Directory { 0o755 } else { 0o644 }, 
+                nlink: 1, uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
+                atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(), 
+            })
+        } else {
+            Err(resp.error_for_status().unwrap_err())
+        }
     }
 }
 
 impl Filesystem for RemoteFS {
+    
+    // 1. getattr: Usa HEAD per ottenere attributi veloci
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         let ttl = Duration::new(1, 0);
-        let attr = if ino == 1 {
-            FileAttr {
-                ino,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::now(),
-                mtime: SystemTime::now(),
-                ctime: SystemTime::now(),
-                crtime: SystemTime::now(),
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                uid: 1000,
-                gid: 1000,
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
+        if let Some(path) = self.get_path_by_ino(ino) {
+            match self.fetch_attr(path, ino) {
+                Ok(attr) => reply.attr(&ttl, &attr),
+                Err(_) => reply.error(ENOENT),
             }
         } else {
-            FileAttr {
-                ino,
-                size: 1024, // temporaneo, si può aggiornare leggendo info dal server
-                blocks: 1,
-                atime: SystemTime::now(),
-                mtime: SystemTime::now(),
-                ctime: SystemTime::now(),
-                crtime: SystemTime::now(),
-                kind: FileType::RegularFile,
-                perm: 0o644,
-                nlink: 1,
-                uid: 1000,
-                gid: 1000,
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
-            }
-        };
-        reply.attr(&ttl, &attr);
+            reply.error(ENOENT);
+        }
     }
 
+    // 2. lookup: Gestisce la gerarchia percorsi
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        if parent != 1 {
-            reply.error(ENOENT);
-            return;
-        }
-
-        let name_str = name.to_str().unwrap_or("");
-        let ino = self.get_ino(name_str);
-
         let ttl = Duration::new(1, 0);
-        let attr = FileAttr {
-            ino,
-            size: 1024,
-            blocks: 1,
-            atime: SystemTime::now(),
-            mtime: SystemTime::now(),
-            ctime: SystemTime::now(),
-            crtime: SystemTime::now(),
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 1,
-            uid: 1000,
-            gid: 1000,
-            rdev: 0,
-            flags: 0,
-            blksize: 512,
+        
+        let parent_path = match self.get_path_by_ino(parent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
         };
-        reply.entry(&ttl, &attr, 0);
+        
+        // Correzione E0277: usa &* per passare Cow<'_, str> a Path::join
+        let child_name = name.to_string_lossy();
+        let child_path = parent_path.join(&*child_name);
+        let ino = self.get_ino_for_path(&child_path); 
+
+        // Richiedi gli attributi al server
+        match self.fetch_attr(&child_path, ino) {
+            Ok(attr) => reply.entry(&ttl, &attr, 0),
+            Err(_) => reply.error(ENOENT), // Risorsa non trovata
+        }
     }
 
+    // 3. readdir: Listare il percorso corretto
     fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
-        if ino != 1 {
-            reply.error(ENOENT);
-            return;
-        }
+        let path_to_list = match self.get_path_by_ino(ino) {
+            Some(p) => p.to_string_lossy().to_string(),
+            None => { reply.error(ENOENT); return; }
+        };
+        
+        // Calcolo dell'inode del genitore
+        let parent_ino = if ino == 1 {
+            1
+        } else {
+            self.get_path_by_ino(ino)
+                .unwrap_or(&PathBuf::from(""))
+                .parent()
+                .and_then(|p| self.path_to_ino.get(p))
+                .copied()
+                .unwrap_or(1)
+        };
 
-        if offset == 0 {
-            let _ = reply.add(1, 1, FileType::Directory, ".");
-            let _ = reply.add(1, 2, FileType::Directory, "..");
 
-            if let Ok(resp) = self.client.get(format!("{}/list/", self.base_url)).send() {
-                if let Ok(files) = resp.json::<Vec<String>>() {
-                    for name in files {
-                        let file_ino = self.get_ino(&name);
-                        // 🔹 conversione u64 -> i64 per offset
-                        let offset_i64: i64 = file_ino.try_into().unwrap();
-                        let _ = reply.add(file_ino, offset_i64, FileType::RegularFile, name);
-                    }
+        let mut entries_to_add: Vec<(u64, String)> = vec![
+            (ino, ".".to_string()),
+            (parent_ino, "..".to_string()),
+        ];
+        
+        // Chiamata all'API: GET /list/path/corretto
+        if let Ok(resp) = self.client.get(format!("{}/list/{}", self.base_url, path_to_list)).send() {
+            if let Ok(files) = resp.json::<Vec<String>>() {
+                for name in files {
+                    let full_child_path = self.get_path_by_ino(ino).unwrap().join(&name);
+                    let file_ino = self.get_ino_for_path(&full_child_path);
+                    
+                    entries_to_add.push((file_ino, name)); 
                 }
+            }
+        }
+    
+        // Aggiunta basata sull'offset
+        for (i, (current_ino, name)) in entries_to_add.into_iter().enumerate().skip(offset as usize) {
+             let offset_i64: i64 = i as i64 + 1;
+             
+             // Determina il tipo di file/directory in base al path e al nome
+             let kind = if name == "." || name == ".." {
+                 FileType::Directory
+             } else { 
+                 let full_path = self.get_path_by_ino(current_ino).unwrap();
+                 if full_path.extension().is_some() {
+                     FileType::RegularFile
+                 } else {
+                     FileType::Directory
+                 }
+             };
+            
+            if reply.add(current_ino, offset_i64, kind, name) {
+                break; 
             }
         }
         reply.ok();
     }
-
+    
+    // 4. read: Lettura standard (ancora inefficiente per file enormi)
     fn read(
         &mut self,
         _req: &Request,
@@ -215,29 +224,29 @@ impl Filesystem for RemoteFS {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        if let Some(name) = self.get_name_by_ino(ino) {
-            // Prendi contenuto reale dal server
-            if let Ok(resp) = self.client.get(format!("{}/files/{}", self.base_url, name))
-                .send()
-                .and_then(|r| r.bytes())
-            {
-                let content = resp.as_ref();
-                let start = offset as usize;
-                if start >= content.len() {
-                    // Offset oltre la fine
-                    reply.data(&[]);
-                    return;
-                }
-                let end = std::cmp::min(start + size as usize, content.len());
-                reply.data(&content[start..end]);
-            } else {
-                reply.error(libc::EIO);
+        let name = match self.get_path_by_ino(ino) {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => { reply.error(ENOENT); return; }
+        };
+
+        if let Ok(resp) = self.client.get(format!("{}/files/{}", self.base_url, name))
+            .send()
+            .and_then(|r| r.bytes())
+        {
+            let content = resp.as_ref();
+            let start = offset as usize;
+            if start >= content.len() {
+                reply.data(&[]);
+                return;
             }
+            let end = std::cmp::min(start + size as usize, content.len());
+            reply.data(&content[start..end]);
         } else {
-            reply.error(ENOENT);
+            reply.error(libc::EIO);
         }
     }
-
+    
+    // 5. setattr: Truncate (PUT con offset 0)
     fn setattr(
         &mut self,
         _req: &Request<'_>,
@@ -256,29 +265,29 @@ impl Filesystem for RemoteFS {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        if let Some(name) = self.get_name_by_ino(ino) {
-            // Se c'è _size, trunciamo il contenuto sul server
-            if let Some(new_size) = _size {
-                let mut content = self.client
-                    .get(format!("{}/files/{}", self.base_url, name))
-                    .send().ok()
-                    .and_then(|r| r.bytes().ok())
-                    .map(|b| b.to_vec())
-                    .unwrap_or_default();
-
-                content.resize(new_size as usize, 0); // Truncate o espandi con zeri
-
-                let _ = self.client.put(format!("{}/files/{}", self.base_url, name))
-                    .body(content)
-                    .send();
-            }
+        let path = match self.get_path_by_ino(ino) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+        
+        // Truncate (modifica della dimensione)
+        if let Some(new_size) = _size {
+            // Se la nuova dimensione è 0, invia PUT con body vuoto all'offset 0 (truncation)
+            let url = format!("{}/files/{}?offset={}", self.base_url, path.to_string_lossy(), new_size);
+            
+            let _ = self.client.put(&url)
+                .body(Vec::new()) // Invia un body vuoto
+                .send();
         }
 
-        // Risposta standard
         let ttl = Duration::new(1, 0);
-        reply.attr(&ttl, &self.get_attr_for_ino(ino));
+        match self.fetch_attr(path, ino) {
+            Ok(attr) => reply.attr(&ttl, &attr),
+            Err(_) => reply.error(ENOENT),
+        }
     }
 
+    // 6. write: Scrittura streaming con offset (Senza GET iniziale!)
     fn write(
         &mut self,
         _req: &Request<'_>,
@@ -291,104 +300,148 @@ impl Filesystem for RemoteFS {
         _context: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let name = match self.get_name_by_ino(ino) {
-            Some(n) => n,
-            None => {
-                reply.error(ENOENT);
-                return;
-            }
+        let path = match self.get_path_by_ino(ino) {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => { reply.error(ENOENT); return; }
         };
 
-        // Contenuto corrente
-        let mut content = self.client.get(format!("{}/files/{}", self.base_url, name))
-            .send().ok()
-            .and_then(|r| r.bytes().ok())
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-
-        // Se il file è aperto in append, posizioniamo offset alla fine
-        let flags = *self.open_flags.lock().unwrap().get(&ino).unwrap_or(&0);
-        const O_APPEND: i32 = 0x400; // flag di append in Linux
-        if flags & O_APPEND != 0 {
-            offset = content.len() as i64;
+        // Gestione O_APPEND: l'offset deve essere la dimensione corrente.
+        const O_APPEND: i32 = 0x400; 
+        if let Some(flags) = self.open_flags.lock().unwrap().get(&ino) {
+            if *flags & O_APPEND != 0 {
+                // Recupera la dimensione con HEAD (veloce)
+                match self.fetch_attr(Path::new(&path), ino) {
+                    Ok(attr) => offset = attr.size as i64,
+                    Err(_) => { reply.error(EIO); return; }
+                }
+            }
         }
+        
+        // Scrittura diretta (PUT /files/<path>?offset=...)
+        let url = format!("{}/files/{}?offset={}", self.base_url, path, offset);
 
-        let offset_usize = offset as usize;
-        if content.len() < offset_usize + data.len() {
-            content.resize(offset_usize + data.len(), 0);
-        }
-        content[offset_usize..offset_usize + data.len()].copy_from_slice(data);
-
-        if self.client.put(format!("{}/files/{}", self.base_url, name))
-            .body(content)
-            .send()
-            .is_ok()
-        {
+        if self.client.put(&url).body(data.to_vec()).send().is_ok() {
             reply.written(data.len() as u32);
         } else {
-            eprintln!("Errore scrittura file {}", name);
             reply.error(libc::EIO);
         }
     }
 
+    // 7. create: Creazione file vuoto
     fn create(
         &mut self,
         _req: &Request<'_>,
         parent: u64,
         name: &OsStr,
-        mode: u32,
+        _mode: u32,
         _umask: u32,
         _flags: i32,
         reply: ReplyCreate,
     ) {
-        if parent != 1 {
-            reply.error(ENOENT);
-            return;
-        }
+        let parent_path = match self.get_path_by_ino(parent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+        
+        let child_name = name.to_string_lossy();
+        let full_path = parent_path.join(&*child_name);
+        
+        let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy());
+        let ino = self.get_ino_for_path(&full_path);
 
-        let name_str = name.to_str().unwrap_or("").to_string();
-        let ino = self.get_ino(&name_str);
-
-        // Crea un file vuoto sul server
-        match self
-            .client
-            .put(format!("{}/files/{}", self.base_url, name_str))
-            .body("")
-            .send()
-        {
-            Ok(_) => {
+        match self.client.put(&url).body("").send() {
+            Ok(resp) => {
                 let ttl = Duration::new(1, 0);
-                let attr = FileAttr {
-                    ino,
-                    size: 0,
-                    blocks: 1,
-                    atime: SystemTime::now(),
-                    mtime: SystemTime::now(),
-                    ctime: SystemTime::now(),
-                    crtime: SystemTime::now(),
-                    kind: FileType::RegularFile,
-                    //perm: mode as u16,
-                    perm: 0o666, //così tutti possono scrivere
-                    nlink: 1,
-                    uid: 1000,
-                    gid: 1000,
-                    rdev: 0,
-                    flags: 0,
-                    blksize: 512,
-                };
-                reply.created(&ttl, &attr, 0, 0, 0);
+                if resp.status().as_u16() == 409 { // Conflict/Exists
+                    reply.error(EEXIST);
+                    return;
+                }
+                
+                match self.fetch_attr(&full_path, ino) {
+                    Ok(attr) => reply.created(&ttl, &attr, 0, 0, 0),
+                    Err(_) => reply.error(EIO),
+                }
             }
-            Err(e) => {
-                eprintln!("Errore creando file remoto {}: {}", name_str, e);
-                reply.error(libc::EIO);
-            }
+            Err(_) => reply.error(EIO),
         }
     }
+    
+    // 8. unlink (File delete)
+    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let parent_path = match self.get_path_by_ino(parent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+        let full_path = parent_path.join(name);
+        let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy());
 
-    // Open: restituisce un handle non-zero per permettere scrittura
+        match self.client.delete(&url).send() {
+            Ok(resp) if resp.status().is_success() => {
+                self.remove_entry_by_path(&full_path);
+                reply.ok();
+            }
+            _ => reply.error(EIO),
+        }
+    }
+    
+    // 9. mkdir (Directory create)
+    fn mkdir(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let parent_path = match self.get_path_by_ino(parent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+        let full_path = parent_path.join(name);
+        let url = format!("{}/mkdir/{}", self.base_url, full_path.to_string_lossy());
+        let ino = self.get_ino_for_path(&full_path);
+
+        match self.client.post(&url).send() {
+            Ok(resp) if resp.status().is_success() => {
+                let ttl = Duration::new(1, 0);
+                match self.fetch_attr(&full_path, ino) {
+                    Ok(attr) => reply.entry(&ttl, &attr, 0),
+                    Err(_) => reply.error(EIO),
+                }
+            }
+            Ok(resp) if resp.status().as_u16() == 409 => reply.error(EEXIST),
+            _ => reply.error(EIO),
+        }
+    }
+    
+    // 10. rmdir (Directory delete)
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let parent_path = match self.get_path_by_ino(parent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+        let full_path = parent_path.join(name);
+        let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy()); 
+
+        match self.client.delete(&url).send() {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    self.remove_entry_by_path(&full_path);
+                    reply.ok();
+                } else if resp.status().as_u16() == 409 { // Directory not empty from server
+                    reply.error(ENOTEMPTY);
+                } else {
+                    reply.error(EIO);
+                }
+            }
+            _ => reply.error(EIO), 
+        }
+    }
+    
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         self.open_flags.lock().unwrap().insert(ino, flags);
-        reply.opened(1, 0); // handle fisso, per semplicità
+        reply.opened(1, 0);
     }
 
     fn destroy(&mut self) {
@@ -397,7 +450,6 @@ impl Filesystem for RemoteFS {
 }
 
 fn main() {
-    // Mountpoint in home
     let home_dir = std::env::var("HOME").expect("HOME environment variable not set");
     let mountpoint = format!("{}/remote-fs", home_dir);
 
@@ -407,17 +459,14 @@ fn main() {
 
     println!("Provo a montare il filesystem su {}", mountpoint);
 
-    // Clona per Ctrl+C
     let mountpoint_ctrlc = mountpoint.clone();
-    let running = Arc::new(AtomicBool::new(true));
-    let r = running.clone();
+
     ctrlc::set_handler(move || {
-        println!("\nRicevuto Ctrl+C! Smonto il filesystem...");
+        println!("\nRicevuto Ctrl+C! Smonto il filesystem (lazy)...");
         let _ = Command::new("fusermount")
-            .arg("-u")
+            .arg("-uz") 
             .arg(&mountpoint_ctrlc)
             .status();
-        r.store(false, Ordering::SeqCst);
     })
     .expect("Errore impostando handler Ctrl+C");
 
@@ -433,4 +482,3 @@ fn main() {
 
     println!("Filesystem smontato correttamente");
 }
-
