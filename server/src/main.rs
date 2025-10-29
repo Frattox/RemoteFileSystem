@@ -150,6 +150,25 @@ fn main() {
                 Err(_) => respond_error(request, 500, "Failed to create directory"),
             }
         }
+
+        else if *method == Method::Post && operation == "rename" {
+            // Il path qui è "old_path/new_path"
+            let mut paths = path.splitn(2, '/');
+            let old_path_str = paths.next().unwrap_or("");
+            let new_path_str = paths.next().unwrap_or("");
+            
+            let real_old = get_real_path(old_path_str);
+            let real_new = get_real_path(new_path_str);
+
+            match fs::rename(real_old, real_new) {
+                Ok(_) => {
+                    let _ = request.respond(Response::from_string("Renamed").with_status_code(200));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => respond_error(request, 404, "Source not found"),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => respond_error(request, 409, "Target already exists"),
+                Err(_) => respond_error(request, 500, "Rename failed"),
+        }
+}
         
         else {
             respond_error(request, 404, "Not Found");

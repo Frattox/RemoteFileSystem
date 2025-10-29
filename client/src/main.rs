@@ -8,13 +8,15 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use std::convert::TryInto;
-use std::borrow::Cow;
+use std::sync::{Mutex};
+// Importazioni aggiuntive per Caching e utility
+use lru::LruCache; 
+use std::num::NonZeroUsize;
+use std::thread;
 
 use std::fs;
 use ctrlc;
 use std::process::Command;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}, Mutex};
 use libc::{EIO, ENOENT, EEXIST, ENOTEMPTY}; 
 use serde::Deserialize;
 
@@ -23,6 +25,7 @@ use serde::Deserialize;
 struct FileList(Vec<String>); 
 
 // Struttura del Filesystem
+#[derive(Debug)]
 struct RemoteFS {
     client: Client,
     base_url: String,
@@ -33,10 +36,15 @@ struct RemoteFS {
     
     next_ino: u64,
     open_flags: Mutex<HashMap<u64, i32>>, 
+    
+    // CACHING LRU con TTL
+    attr_cache: Mutex<LruCache<u64, (FileAttr, SystemTime)>>, 
 }
 
 impl RemoteFS {
     fn new(base_url: &str) -> Self {
+        // Correzione E0308: Conversione corretta
+        let cache_size = NonZeroUsize::new(1000).unwrap();
         let mut fs = Self {
             client: Client::new(),
             base_url: base_url.to_string(),
@@ -44,14 +52,14 @@ impl RemoteFS {
             path_to_ino: HashMap::new(),
             next_ino: 2, 
             open_flags: Mutex::new(HashMap::new()),
+            // Correzione E0308: Usiamo .into() per convertire NonZeroUsize in usize
+            attr_cache: Mutex::new(LruCache::new(cache_size.into())),
         };
-        // Inode 1 è sempre la root, rappresentata da PathBuf::from("")
         fs.ino_to_path.insert(1, PathBuf::from("")); 
         fs.path_to_ino.insert(PathBuf::from(""), 1);
         fs
     }
 
-    // Metodo per trovare/creare inode in base al percorso completo
     fn get_ino_for_path(&mut self, path: &Path) -> u64 {
         if let Some(&ino) = self.path_to_ino.get(path) {
             ino
@@ -75,7 +83,10 @@ impl RemoteFS {
         }
     }
     
-    // Helper che usa HEAD per ottenere attributi corretti (Performance!)
+    fn invalidate_cache(&mut self, ino: u64) {
+        self.attr_cache.lock().unwrap().pop(&ino);
+    }
+    
     fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
         if ino == 1 {
             return Ok(FileAttr {
@@ -87,7 +98,6 @@ impl RemoteFS {
         
         let url = format!("{}/files/{}", self.base_url, path.to_string_lossy());
         
-        // USIAMO HEAD per la performance!
         let resp = self.client.head(&url).send()?;
         
         if resp.status().is_success() {
@@ -97,9 +107,8 @@ impl RemoteFS {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             
-            // Tentativo di capire se è Directory o File in base all'esistenza
             let kind = if path.extension().is_none() && path.file_name().is_some() {
-                 FileType::Directory // Potrebbe essere una directory se non ha estensione
+                 FileType::Directory
             } else { 
                 FileType::RegularFile 
             };
@@ -114,52 +123,73 @@ impl RemoteFS {
             Err(resp.error_for_status().unwrap_err())
         }
     }
+
+    fn get_attr_cached(&mut self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
+        let ttl_duration = Duration::from_secs(3); 
+        let now = SystemTime::now();
+
+        // 1. Controlla la cache
+        {
+            let mut cache = self.attr_cache.lock().unwrap();
+            if let Some((attr, expiration)) = cache.get(&ino) {
+                if *expiration > now {
+                    return Ok(*attr); 
+                }
+            }
+        }
+        
+        // 2. Cache miss o scaduta: Richiedi al server
+        let attr = self.fetch_attr(path, ino)?;
+        
+        // 3. Salva nella cache
+        let expiration = now + ttl_duration;
+        self.attr_cache.lock().unwrap().put(ino, (attr, expiration));
+
+        Ok(attr)
+    }
 }
 
 impl Filesystem for RemoteFS {
     
-    // 1. getattr: Usa HEAD per ottenere attributi veloci
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        let ttl = Duration::new(1, 0);
-        if let Some(path) = self.get_path_by_ino(ino) {
-            match self.fetch_attr(path, ino) {
-                Ok(attr) => reply.attr(&ttl, &attr),
-                Err(_) => reply.error(ENOENT),
-            }
-        } else {
-            reply.error(ENOENT);
+        let ttl = Duration::new(3, 0); 
+        
+        // Correzione E0502: Creiamo una PathBuf di proprietà per non mantenere il prestito.
+        let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+
+        match self.get_attr_cached(&path, ino) {
+            Ok(attr) => reply.attr(&ttl, &attr),
+            Err(_) => reply.error(ENOENT),
         }
     }
 
-    // 2. lookup: Gestisce la gerarchia percorsi
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let ttl = Duration::new(1, 0);
+        let ttl = Duration::new(3, 0);
         
         let parent_path = match self.get_path_by_ino(parent) {
             Some(p) => p,
             None => { reply.error(ENOENT); return; }
         };
         
-        // Correzione E0277: usa &* per passare Cow<'_, str> a Path::join
         let child_name = name.to_string_lossy();
         let child_path = parent_path.join(&*child_name);
         let ino = self.get_ino_for_path(&child_path); 
 
-        // Richiedi gli attributi al server
-        match self.fetch_attr(&child_path, ino) {
+        match self.get_attr_cached(&child_path, ino) {
             Ok(attr) => reply.entry(&ttl, &attr, 0),
-            Err(_) => reply.error(ENOENT), // Risorsa non trovata
+            Err(_) => reply.error(ENOENT), 
         }
     }
 
-    // 3. readdir: Listare il percorso corretto
     fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
         let path_to_list = match self.get_path_by_ino(ino) {
             Some(p) => p.to_string_lossy().to_string(),
             None => { reply.error(ENOENT); return; }
         };
         
-        // Calcolo dell'inode del genitore
         let parent_ino = if ino == 1 {
             1
         } else {
@@ -177,7 +207,6 @@ impl Filesystem for RemoteFS {
             (parent_ino, "..".to_string()),
         ];
         
-        // Chiamata all'API: GET /list/path/corretto
         if let Ok(resp) = self.client.get(format!("{}/list/{}", self.base_url, path_to_list)).send() {
             if let Ok(files) = resp.json::<Vec<String>>() {
                 for name in files {
@@ -189,14 +218,13 @@ impl Filesystem for RemoteFS {
             }
         }
     
-        // Aggiunta basata sull'offset
         for (i, (current_ino, name)) in entries_to_add.into_iter().enumerate().skip(offset as usize) {
              let offset_i64: i64 = i as i64 + 1;
              
-             // Determina il tipo di file/directory in base al path e al nome
              let kind = if name == "." || name == ".." {
                  FileType::Directory
              } else { 
+                 // Ottieni il percorso per determinare se è un file o una directory
                  let full_path = self.get_path_by_ino(current_ino).unwrap();
                  if full_path.extension().is_some() {
                      FileType::RegularFile
@@ -212,7 +240,6 @@ impl Filesystem for RemoteFS {
         reply.ok();
     }
     
-    // 4. read: Lettura standard (ancora inefficiente per file enormi)
     fn read(
         &mut self,
         _req: &Request,
@@ -246,7 +273,6 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    // 5. setattr: Truncate (PUT con offset 0)
     fn setattr(
         &mut self,
         _req: &Request<'_>,
@@ -265,29 +291,34 @@ impl Filesystem for RemoteFS {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        let path = match self.get_path_by_ino(ino) {
+        // 1. Otteniamo e cloniamo il percorso per terminare il prestito immutabile immediatamente.
+        let path_owned = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
             Some(p) => p,
             None => { reply.error(ENOENT); return; }
         };
-        
-        // Truncate (modifica della dimensione)
+        let path = path_owned.as_path(); // Usiamo un riferimento &Path quando serve
+
+        // 2. Truncate (modifica della dimensione: richiesto dal sistema per preparare la scrittura o per troncare)
         if let Some(new_size) = _size {
-            // Se la nuova dimensione è 0, invia PUT con body vuoto all'offset 0 (truncation)
+            // La logica lato server usa PUT con offset=X per truncare.
             let url = format!("{}/files/{}?offset={}", self.base_url, path.to_string_lossy(), new_size);
-            
             let _ = self.client.put(&url)
                 .body(Vec::new()) // Invia un body vuoto
                 .send();
         }
 
-        let ttl = Duration::new(1, 0);
-        match self.fetch_attr(path, ino) {
+        // 3. Invalida la cache del file dopo l'operazione di scrittura/truncate.
+        //    Qui self è mutabile senza conflitti.
+        self.invalidate_cache(ino);
+
+        // 4. Risposta finale: usa la cache per restituire i nuovi attributi.
+        let ttl = Duration::new(3, 0); 
+        match self.get_attr_cached(path, ino) {
             Ok(attr) => reply.attr(&ttl, &attr),
             Err(_) => reply.error(ENOENT),
         }
     }
 
-    // 6. write: Scrittura streaming con offset (Senza GET iniziale!)
     fn write(
         &mut self,
         _req: &Request<'_>,
@@ -300,34 +331,36 @@ impl Filesystem for RemoteFS {
         _context: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let path = match self.get_path_by_ino(ino) {
-            Some(n) => n.to_string_lossy().to_string(),
+        let path_str = match self.get_path_by_ino(ino).map(|p| p.to_string_lossy().to_string()) {
+            Some(n) => n,
             None => { reply.error(ENOENT); return; }
         };
 
-        // Gestione O_APPEND: l'offset deve essere la dimensione corrente.
         const O_APPEND: i32 = 0x400; 
-        if let Some(flags) = self.open_flags.lock().unwrap().get(&ino) {
-            if *flags & O_APPEND != 0 {
-                // Recupera la dimensione con HEAD (veloce)
-                match self.fetch_attr(Path::new(&path), ino) {
+        
+        // Correzione E0502: Gestione del prestito per open_flags
+        let flags_option = self.open_flags.lock().unwrap().get(&ino).copied();
+        
+        if let Some(flags) = flags_option {
+            if flags & O_APPEND != 0 {
+                // Necessario usare get_attr_cached qui per l'offset
+                match self.get_attr_cached(Path::new(&path_str), ino) {
                     Ok(attr) => offset = attr.size as i64,
                     Err(_) => { reply.error(EIO); return; }
                 }
             }
         }
         
-        // Scrittura diretta (PUT /files/<path>?offset=...)
-        let url = format!("{}/files/{}?offset={}", self.base_url, path, offset);
+        let url = format!("{}/files/{}?offset={}", self.base_url, path_str, offset);
 
         if self.client.put(&url).body(data.to_vec()).send().is_ok() {
+            self.invalidate_cache(ino);
             reply.written(data.len() as u32);
         } else {
             reply.error(libc::EIO);
         }
     }
 
-    // 7. create: Creazione file vuoto
     fn create(
         &mut self,
         _req: &Request<'_>,
@@ -351,13 +384,16 @@ impl Filesystem for RemoteFS {
 
         match self.client.put(&url).body("").send() {
             Ok(resp) => {
-                let ttl = Duration::new(1, 0);
-                if resp.status().as_u16() == 409 { // Conflict/Exists
+                let ttl = Duration::new(3, 0); 
+                if resp.status().as_u16() == 409 { 
                     reply.error(EEXIST);
                     return;
                 }
                 
-                match self.fetch_attr(&full_path, ino) {
+                self.invalidate_cache(parent);
+                
+                let full_path_owned = full_path.to_path_buf();
+                match self.get_attr_cached(&full_path_owned, ino) {
                     Ok(attr) => reply.created(&ttl, &attr, 0, 0, 0),
                     Err(_) => reply.error(EIO),
                 }
@@ -366,7 +402,53 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    // 8. unlink (File delete)
+    fn rename(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        _flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        // 1. Costruisci i vecchi e nuovi percorsi completi
+        let old_parent_path = match self.get_path_by_ino(parent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+        let new_parent_path = match self.get_path_by_ino(newparent) {
+            Some(p) => p,
+            None => { reply.error(ENOENT); return; }
+        };
+
+        let old_path = old_parent_path.join(name);
+        let new_path = new_parent_path.join(newname);
+        
+        let old_path_str = old_path.to_string_lossy();
+        let new_path_str = new_path.to_string_lossy();
+
+        let url = format!("{}/rename/{}/{}", self.base_url, old_path_str, new_path_str);
+
+        // 2. Chiama l'API Rename (richiede implementazione lato server)
+        match self.client.post(&url).send() {
+            Ok(resp) if resp.status().is_success() => {
+                // 3. Aggiorna la cache del client (cruciale!)
+                if let Some(ino) = self.path_to_ino.remove(&old_path) {
+                    self.path_to_ino.insert(new_path.clone(), ino);
+                    self.ino_to_path.insert(ino, new_path); 
+                    
+                    // Invalida anche la cache del vecchio e nuovo genitore
+                    self.invalidate_cache(parent);
+                    self.invalidate_cache(newparent);
+                }
+                reply.ok();
+            }
+            Ok(resp) if resp.status().as_u16() == 409 => reply.error(EEXIST),
+            _ => reply.error(EIO),
+        }
+    }
+
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let parent_path = match self.get_path_by_ino(parent) {
             Some(p) => p,
@@ -377,6 +459,7 @@ impl Filesystem for RemoteFS {
 
         match self.client.delete(&url).send() {
             Ok(resp) if resp.status().is_success() => {
+                self.invalidate_cache(parent);
                 self.remove_entry_by_path(&full_path);
                 reply.ok();
             }
@@ -384,7 +467,6 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    // 9. mkdir (Directory create)
     fn mkdir(
         &mut self,
         _req: &Request<'_>,
@@ -404,9 +486,16 @@ impl Filesystem for RemoteFS {
 
         match self.client.post(&url).send() {
             Ok(resp) if resp.status().is_success() => {
-                let ttl = Duration::new(1, 0);
-                match self.fetch_attr(&full_path, ino) {
-                    Ok(attr) => reply.entry(&ttl, &attr, 0),
+                let ttl = Duration::new(3, 0);
+                self.invalidate_cache(parent); 
+                
+                let full_path_owned = full_path.to_path_buf();
+                match self.get_attr_cached(&full_path_owned, ino) {
+                    Ok(mut attr) => {
+                        // Forziamo il tipo Directory qui, dato che l'abbiamo appena creata.
+                        attr.kind = FileType::Directory; 
+                        reply.entry(&ttl, &attr, 0)
+                    },
                     Err(_) => reply.error(EIO),
                 }
             }
@@ -415,7 +504,6 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    // 10. rmdir (Directory delete)
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let parent_path = match self.get_path_by_ino(parent) {
             Some(p) => p,
@@ -427,9 +515,10 @@ impl Filesystem for RemoteFS {
         match self.client.delete(&url).send() {
             Ok(resp) => {
                 if resp.status().is_success() {
+                    self.invalidate_cache(parent);
                     self.remove_entry_by_path(&full_path);
                     reply.ok();
-                } else if resp.status().as_u16() == 409 { // Directory not empty from server
+                } else if resp.status().as_u16() == 409 { 
                     reply.error(ENOTEMPTY);
                 } else {
                     reply.error(EIO);
@@ -450,6 +539,9 @@ impl Filesystem for RemoteFS {
 }
 
 fn main() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    
     let home_dir = std::env::var("HOME").expect("HOME environment variable not set");
     let mountpoint = format!("{}/remote-fs", home_dir);
 
@@ -463,6 +555,7 @@ fn main() {
 
     ctrlc::set_handler(move || {
         println!("\nRicevuto Ctrl+C! Smonto il filesystem (lazy)...");
+        thread::sleep(Duration::from_millis(50));
         let _ = Command::new("fusermount")
             .arg("-uz") 
             .arg(&mountpoint_ctrlc)
