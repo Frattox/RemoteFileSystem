@@ -19,6 +19,12 @@ use ctrlc;
 use std::process::Command;
 use libc::{EIO, ENOENT, EEXIST, ENOTEMPTY}; 
 use serde::Deserialize;
+use lazy_static::lazy_static;
+
+// --- Cache dimensioni file ---
+lazy_static! {
+    static ref FILE_SIZES: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
+}
 
 // Strutture per la comunicazione (semplificate)
 #[derive(Debug, Deserialize)]
@@ -90,62 +96,116 @@ impl RemoteFS {
     fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
         if ino == 1 {
             return Ok(FileAttr {
-                ino, size: 0, blocks: 0, kind: FileType::Directory, perm: 0o755, nlink: 2,
-                atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(), 
-                uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
+                ino,
+                size: 0,
+                blocks: 0,
+                kind: FileType::Directory,
+                perm: 0o755,
+                nlink: 2,
+                atime: SystemTime::now(),
+                mtime: SystemTime::now(),
+                ctime: SystemTime::now(),
+                crtime: SystemTime::now(),
+                uid: 1000,
+                gid: 1000,
+                rdev: 0,
+                flags: 0,
+                blksize: 512,
             });
         }
-        
-        let url = format!("{}/files/{}", self.base_url, path.to_string_lossy());
-        
-        let resp = self.client.head(&url).send()?;
-        
-        if resp.status().is_success() {
-            let size = resp.headers()
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            
-            let kind = if path.extension().is_none() && path.file_name().is_some() {
-                 FileType::Directory
-            } else { 
-                FileType::RegularFile 
-            };
-            
-            Ok(FileAttr {
-                ino, size, blocks: (size + 511) / 512, 
-                kind: kind, perm: if kind == FileType::Directory { 0o755 } else { 0o644 }, 
-                nlink: 1, uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
-                atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(), 
-            })
-        } else {
-            Err(resp.error_for_status().unwrap_err())
-        }
+
+        let path_str = path.to_string_lossy().to_string();
+
+        // prova rapida nella cache locale
+        let size = {
+            let cache_guard = FILE_SIZES.lock().unwrap();
+            cache_guard.get(&path_str).cloned()
+        }.unwrap_or_else(|| {
+            // Se non in cache: fai HEAD con timeout breve; fallback rapido se fallisce.
+            let url = format!("{}/files/{}", self.base_url, path_str);
+            let mut size: u64 = 0;
+
+            // HEAD con timeout 1s (rapido)
+            if let Ok(resp) = self.client.head(&url).timeout(Duration::from_secs(1)).send() {
+                size = resp.headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+
+            // fallback: GET 0-0 con timeout breve
+            if size == 0 {
+                if let Ok(get_resp) = self.client
+                    .get(&url)
+                    .header("Range", "bytes=0-0")
+                    .timeout(Duration::from_secs(1))
+                    .send()
+                {
+                    if get_resp.status().is_success() {
+                        size = get_resp.headers()
+                            .get("content-range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.split('/').nth(1))
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(1); // fallback sicuro 1 byte
+                    }
+                }
+            }
+
+            // aggiorna cache locale (non blocca più di tanto)
+            let mut w = FILE_SIZES.lock().unwrap();
+            w.insert(path_str.clone(), size);
+            size
+        });
+
+        // Evitiamo operazioni HEAD aggiuntive pesanti: assumiamo file se size>0
+        let kind = if size > 0 { FileType::RegularFile } else { FileType::RegularFile };
+
+        Ok(FileAttr {
+            ino,
+            size,
+            blocks: if size == 0 { 0 } else { (size + 511) / 512 },
+            kind,
+            perm: if kind == FileType::Directory { 0o755 } else { 0o644 },
+            nlink: 1,
+            uid: 1000,
+            gid: 1000,
+            rdev: 0,
+            flags: 0,
+            blksize: 512,
+            atime: SystemTime::now(),
+            mtime: SystemTime::now(),
+            ctime: SystemTime::now(),
+            crtime: SystemTime::now(),
+        })
     }
 
     fn get_attr_cached(&mut self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
         let ttl_duration = Duration::from_secs(3); 
         let now = SystemTime::now();
 
-        // 1. Controlla la cache
         {
             let mut cache = self.attr_cache.lock().unwrap();
             if let Some((attr, expiration)) = cache.get(&ino) {
                 if *expiration > now {
-                    return Ok(*attr); 
+                    return Ok(*attr);
                 }
             }
         }
-        
-        // 2. Cache miss o scaduta: Richiedi al server
+
         let attr = self.fetch_attr(path, ino)?;
-        
-        // 3. Salva nella cache
         let expiration = now + ttl_duration;
         self.attr_cache.lock().unwrap().put(ino, (attr, expiration));
-
         Ok(attr)
+    }
+
+    fn update_file_size(&self, path: &Path, offset: u64, bytes_written: u64) {
+        let path_str = path.to_string_lossy().to_string();
+        let mut cache = FILE_SIZES.lock().unwrap();
+        let current = cache.get(&path_str).cloned().unwrap_or(0);
+        let new_size = std::cmp::max(current, offset + bytes_written);
+        cache.insert(path_str, new_size);
     }
 }
 
@@ -184,59 +244,61 @@ impl Filesystem for RemoteFS {
         }
     }
 
-    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
-        let path_to_list = match self.get_path_by_ino(ino) {
-            Some(p) => p.to_string_lossy().to_string(),
+    fn readdir(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        // copia la PathBuf (evita borrow su self)
+        let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
+            Some(p) => p,
             None => { reply.error(ENOENT); return; }
         };
-        
+
+        // parent ino
         let parent_ino = if ino == 1 {
             1
         } else {
-            self.get_path_by_ino(ino)
-                .unwrap_or(&PathBuf::from(""))
-                .parent()
+            path.parent()
                 .and_then(|p| self.path_to_ino.get(p))
                 .copied()
                 .unwrap_or(1)
         };
 
-
-        let mut entries_to_add: Vec<(u64, String)> = vec![
-            (ino, ".".to_string()),
-            (parent_ino, "..".to_string()),
+        // sempre forniamo . e ..
+        let mut entries: Vec<(u64, String, FileType)> = vec![
+            (ino, ".".to_string(), FileType::Directory),
+            (parent_ino, "..".to_string(), FileType::Directory),
         ];
-        
-        if let Ok(resp) = self.client.get(format!("{}/list/{}", self.base_url, path_to_list)).send() {
-            if let Ok(files) = resp.json::<Vec<String>>() {
-                for name in files {
-                    let full_child_path = self.get_path_by_ino(ino).unwrap().join(&name);
-                    let file_ino = self.get_ino_for_path(&full_child_path);
-                    
-                    entries_to_add.push((file_ino, name)); 
+
+        // prova rapida a ottenere la lista remota con timeout corto
+        if let Ok(resp) = self.client
+            .get(format!("{}/list/{}", self.base_url, path.to_string_lossy()))
+            .timeout(Duration::from_secs(1))
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(files) = resp.json::<Vec<String>>() {
+                    for name in files {
+                        let child_path = path.join(&name);
+                        // copia il path per passare a get_ino_for_path
+                        let ino_child = self.get_ino_for_path(&child_path);
+                        entries.push((ino_child, name, FileType::RegularFile));
+                    }
                 }
             }
         }
-    
-        for (i, (current_ino, name)) in entries_to_add.into_iter().enumerate().skip(offset as usize) {
-             let offset_i64: i64 = i as i64 + 1;
-             
-             let kind = if name == "." || name == ".." {
-                 FileType::Directory
-             } else { 
-                 // Ottieni il percorso per determinare se è un file o una directory
-                 let full_path = self.get_path_by_ino(current_ino).unwrap();
-                 if full_path.extension().is_some() {
-                     FileType::RegularFile
-                 } else {
-                     FileType::Directory
-                 }
-             };
-            
-            if reply.add(current_ino, offset_i64, kind, name) {
-                break; 
+
+        // riempi la directory rispettando offset
+        for (i, (e_ino, name, kind)) in entries.into_iter().enumerate().skip(offset as usize) {
+            if reply.add(e_ino, (i + 1) as i64, kind, name) {
+                break;
             }
         }
+
         reply.ok();
     }
     
@@ -251,67 +313,37 @@ impl Filesystem for RemoteFS {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        let name = match self.get_path_by_ino(ino) {
-            Some(n) => n.to_string_lossy().to_string(),
+        let path = match self.get_path_by_ino(ino) {
+            Some(p) => p.to_string_lossy().to_string(),
             None => { reply.error(ENOENT); return; }
         };
 
-        if let Ok(resp) = self.client.get(format!("{}/files/{}", self.base_url, name))
+        let start = offset as u64;
+        let end = start + size as u64 - 1;
+
+        let url = format!("{}/files/{}", self.base_url, path);
+
+        match self.client.get(&url)
+            .header("Range", format!("bytes={}-{}", start, end))
             .send()
             .and_then(|r| r.bytes())
         {
-            let content = resp.as_ref();
-            let start = offset as usize;
-            if start >= content.len() {
-                reply.data(&[]);
-                return;
-            }
-            let end = std::cmp::min(start + size as usize, content.len());
-            reply.data(&content[start..end]);
-        } else {
-            reply.error(libc::EIO);
+            Ok(chunk) => reply.data(&chunk),
+            Err(_) => reply.error(EIO),
         }
     }
     
-    fn setattr(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        _size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        _fh: Option<u64>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<u32>,
-        reply: ReplyAttr,
-    ) {
-        // 1. Otteniamo e cloniamo il percorso per terminare il prestito immutabile immediatamente.
-        let path_owned = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
-        let path = path_owned.as_path(); // Usiamo un riferimento &Path quando serve
+    fn setattr(&mut self, _req: &Request<'_>, ino: u64, _mode: Option<u32>, _uid: Option<u32>, _gid: Option<u32>, _size: Option<u64>, _atime: Option<TimeOrNow>, _mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, _fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr) {
+        let path_owned = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let path = path_owned.as_path();
 
-        // 2. Truncate (modifica della dimensione: richiesto dal sistema per preparare la scrittura o per troncare)
         if let Some(new_size) = _size {
-            // La logica lato server usa PUT con offset=X per truncare.
             let url = format!("{}/files/{}?offset={}", self.base_url, path.to_string_lossy(), new_size);
-            let _ = self.client.put(&url)
-                .body(Vec::new()) // Invia un body vuoto
-                .send();
+            let _ = self.client.put(&url).body(Vec::new()).send();
+            self.update_file_size(path, 0, new_size);
         }
 
-        // 3. Invalida la cache del file dopo l'operazione di scrittura/truncate.
-        //    Qui self è mutabile senza conflitti.
         self.invalidate_cache(ino);
-
-        // 4. Risposta finale: usa la cache per restituire i nuovi attributi.
         let ttl = Duration::new(3, 0); 
         match self.get_attr_cached(path, ino) {
             Ok(attr) => reply.attr(&ttl, &attr),
@@ -319,47 +351,34 @@ impl Filesystem for RemoteFS {
         }
     }
 
-    fn write(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        mut offset: i64,
-        data: &[u8],
-        _flags: u32,
-        _lock_owner: i32,
-        _context: Option<u64>,
-        reply: ReplyWrite,
-    ) {
-        let path_str = match self.get_path_by_ino(ino).map(|p| p.to_string_lossy().to_string()) {
-            Some(n) => n,
-            None => { reply.error(ENOENT); return; }
+    fn write(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, mut offset: i64, data: &[u8], _flags: u32, _lock_owner: i32, _context: Option<u64>, reply: ReplyWrite) {
+        let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        const O_APPEND: i32 = 0x400;
+
+        // Risolto borrow E0502 copiando il valore
+        let append_flag = {
+            let guard = self.open_flags.lock().unwrap();
+            guard.get(&ino).cloned()
         };
 
-        const O_APPEND: i32 = 0x400; 
-        
-        // Correzione E0502: Gestione del prestito per open_flags
-        let flags_option = self.open_flags.lock().unwrap().get(&ino).copied();
-        
-        if let Some(flags) = flags_option {
+        if let Some(flags) = append_flag {
             if flags & O_APPEND != 0 {
-                // Necessario usare get_attr_cached qui per l'offset
-                match self.get_attr_cached(Path::new(&path_str), ino) {
-                    Ok(attr) => offset = attr.size as i64,
-                    Err(_) => { reply.error(EIO); return; }
-                }
+                offset = self.get_attr_cached(&path, ino).map(|a| a.size as i64).unwrap_or(offset);
             }
         }
-        
-        let url = format!("{}/files/{}?offset={}", self.base_url, path_str, offset);
 
-        if self.client.put(&url).body(data.to_vec()).send().is_ok() {
-            self.invalidate_cache(ino);
-            reply.written(data.len() as u32);
-        } else {
-            reply.error(libc::EIO);
+        let url = format!("{}/files/{}?offset={}", self.base_url, path.to_string_lossy(), offset);
+
+        match self.client.put(&url).body(data.to_vec()).send() {
+            Ok(resp) if resp.status().is_success() => {
+                self.invalidate_cache(ino);
+                self.update_file_size(&path, offset as u64, data.len() as u64);
+                reply.written(data.len() as u32);
+            }
+            _ => reply.error(EIO),
         }
     }
+
 
     fn create(
         &mut self,

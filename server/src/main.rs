@@ -89,13 +89,97 @@ fn main() {
 
         else if *method == Method::Get && operation == "files" {
             let real_path = get_real_path(path);
-            match fs::read(&real_path) {
-                Ok(content) => {
-                    let response = Response::from_data(content);
-                    let _ = request.respond(response);
+
+            let metadata = match fs::metadata(&real_path) {
+                Ok(m) => m,
+                Err(_) => {
+                    respond_error(request, 404, "File not found");
+                    continue;
                 }
-                Err(_) => respond_error(request, 404, "File not found or read error"),
+            };
+            let file_size = metadata.len();
+
+            // --- Controlla l'header "Range" ---
+            let mut range_start: u64 = 0;
+            let mut range_end: u64 = file_size - 1;
+            let mut is_partial = false;
+
+            for header in request.headers() {
+                if header.field.equiv("Range") {
+                    if let Some(range_str) = header.value.as_str().strip_prefix("bytes=") {
+                        let parts: Vec<&str> = range_str.split('-').collect();
+
+                        if let Some(start) = parts.get(0).and_then(|s| s.parse::<u64>().ok()) {
+                            range_start = start;
+                        }
+
+                        if let Some(end) = parts.get(1)
+                            .and_then(|s| if !s.is_empty() { s.parse::<u64>().ok() } else { None })
+                        {
+                            range_end = end.min(file_size - 1);
+                        }
+
+                        is_partial = true;
+                    }
+                }
             }
+
+            if range_end < range_start {
+                respond_error(request, 416, "Invalid Range");
+                continue;
+            }
+
+            let read_len = (range_end - range_start + 1) as usize;
+            let mut buffer = vec![0; read_len];
+
+            let mut file = match File::open(&real_path) {
+                Ok(f) => f,
+                Err(_) => {
+                    respond_error(request, 404, "File not found");
+                    continue;
+                }
+            };
+
+            if let Err(_) = file.seek(SeekFrom::Start(range_start)) {
+                respond_error(request, 500, "Seek failed");
+                continue;
+            }
+            if let Err(_) = file.read_exact(&mut buffer) {
+                respond_error(request, 500, "Read failed");
+                continue;
+            }
+
+            let mut response = Response::from_data(buffer);
+
+            // --- Content-Type e Content-Disposition ---
+            let ext = real_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let content_type = match ext {
+                "pdf" => "application/pdf",
+                "txt" => "text/plain",
+                "json" => "application/json",
+                _ => "application/octet-stream",
+            };
+            response = response.with_header(Header::from_bytes("Content-Type", content_type.as_bytes()).unwrap());
+
+            if ext == "pdf" {
+                response = response.with_header(Header::from_bytes(
+                    "Content-Disposition",
+                    format!("inline; filename=\"{}\"", real_path.file_name().unwrap().to_string_lossy()).as_bytes()
+                ).unwrap());
+            }
+
+            if is_partial {
+                let content_range_value = format!("bytes {}-{}/{}", range_start, range_end, file_size);
+                response = response
+                    .with_status_code(206)
+                    .with_header(Header::from_bytes("Content-Range", content_range_value.as_bytes()).unwrap());
+            } else {
+                response = response.with_status_code(200);
+            }
+
+            response = response.with_header(Header::from_bytes("Content-Length", read_len.to_string().as_bytes()).unwrap());
+
+            let _ = request.respond(response);
         }
 
         else if *method == Method::Put && operation == "files" {
@@ -103,21 +187,43 @@ fn main() {
             let offset = extract_offset(&path_with_query);
 
             let mut content_bytes = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut content_bytes);
-            
-            match OpenOptions::new().write(true).create(true).open(&real_path) {
-                Ok(file) => {
-                    match file.write_at(&content_bytes, offset as u64) {
-                        Ok(_) => {
-                            let _ = request.respond(Response::from_string("OK").with_status_code(200));
-                        }
-                        Err(_) => respond_error(request, 500, "Write at offset failed"),
-                    }
+            if let Err(_) = request.as_reader().read_to_end(&mut content_bytes) {
+                respond_error(request, 500, "Failed to read request body");
+                continue;
+            }
+
+            // Apri il file in modalità write + create, senza troncamento
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(&real_path)
+            {
+                Ok(f) => f,
+                Err(_) => {
+                    respond_error(request, 500, "Failed to open file");
+                    continue;
                 }
-                Err(_) => respond_error(request, 500, "Failed to open file for writing"),
+            };
+
+            // Se l'offset è più grande della dimensione corrente, allunga il file
+            let current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset as u64 > current_size {
+                if let Err(_) = file.set_len(offset as u64) {
+                    respond_error(request, 500, "Failed to extend file");
+                    continue;
+                }
+            }
+
+            // Scrivi i bytes all'offset corretto
+            match file.write_at(&content_bytes, offset as u64) {
+                Ok(written) => {
+                    println!("Received {} bytes for {:?}", written, &real_path);
+                    let _ = request.respond(Response::from_string("OK").with_status_code(200));
+                }
+                Err(_) => respond_error(request, 500, "Write at offset failed"),
             }
         }
-        
+
         else if *method == Method::Delete && operation == "files" {
             let real_path = get_real_path(path);
             

@@ -1,0 +1,89 @@
+nohup: ignoring input
+Provo a montare il filesystem su /home/gere/remote-fs
+CACHE MISS: INO 1 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE MISS: INO 2 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: total
+CACHE MISS: INO 2 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: total
+CACHE MISS: INO 3 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: drwxr-xr-x
+CACHE MISS: INO 3 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: drwxr-xr-x
+CACHE MISS: INO 4 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: gere
+CACHE MISS: INO 4 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: gere
+CACHE MISS: INO 5 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: Oct
+CACHE MISS: INO 5 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: Oct
+CACHE MISS: INO 6 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: 31
+CACHE MISS: INO 6 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: 31
+CACHE MISS: INO 7 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: -rw-r--r--
+CACHE MISS: INO 7 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: -rw-r--r--
+CACHE MISS: INO 8 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: cartella_esempio
+CACHE MISS: INO 9 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: file1.txt
+CACHE HIT: Attributi trovati in cache per INO: 8 (Scade tra 2.996035s)
+CACHE HIT: Attributi trovati in cache per INO: 9 (Scade tra 2.9968991s)
+CACHE MISS: INO 10 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: ls
+CACHE MISS: INO 10 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: ls
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE HIT: Attributi trovati in cache per INO: 8 (Scade tra 1.9321363s)
+CACHE HIT: Attributi trovati in cache per INO: 9 (Scade tra 1.9336739s)
+CACHE MISS: INO 10 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: ls
+CACHE MISS: INO 10 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: ls
+CACHE HIT: Attributi trovati in cache per INO: 1 (Scade tra 1.7090037s)
+CACHE HIT: Attributi trovati in cache per INO: 8 (Scade tra 0.6421413s)
+CACHE HIT: Attributi trovati in cache per INO: 9 (Scade tra 0.64368534s)
+CACHE MISS: INO 10 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: ls
+CACHE MISS: INO 10 non trovato.
+CACHE MISS/FETCH: Richiedo metadati per: ls
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+CACHE EXPIRED: Attributi per INO: 1
+CACHE MISS/FETCH: Richiedo metadati per: 
+Filesystem smontato correttamente
+Filesystem smontato correttamente
