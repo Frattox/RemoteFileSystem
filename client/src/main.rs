@@ -3,11 +3,12 @@ use fuser::{
     ReplyData, ReplyDirectory, ReplyEntry, Request, ReplyOpen,
     TimeOrNow, ReplyWrite, ReplyEmpty, ReplyCreate,
 };
+use std::time::{SystemTime, UNIX_EPOCH, Duration};
+use serde::{Deserialize, Serialize};
 use reqwest::blocking::Client;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 use std::sync::{Mutex};
 // Importazioni aggiuntive per Caching e utility
 use lru::LruCache; 
@@ -18,8 +19,17 @@ use std::fs;
 use ctrlc;
 use std::process::Command;
 use libc::{EIO, ENOENT, EEXIST, ENOTEMPTY}; 
-use serde::Deserialize;
 use lazy_static::lazy_static;
+
+#[derive(Debug, Deserialize)]
+struct FileMeta {
+    kind: String, 
+    size: u64,
+    mtime_secs: u64,
+    permissions: u32,
+    uid: u32,
+    gid: u32,
+}
 
 // --- Cache dimensioni file ---
 lazy_static! {
@@ -93,96 +103,59 @@ impl RemoteFS {
         self.attr_cache.lock().unwrap().pop(&ino);
     }
     
-    fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
+    fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, Box<dyn std::error::Error>> {
+        
+        // Logica per la root (ino 1) — Invariata
         if ino == 1 {
             return Ok(FileAttr {
-                ino,
-                size: 0,
-                blocks: 0,
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                atime: SystemTime::now(),
-                mtime: SystemTime::now(),
-                ctime: SystemTime::now(),
-                crtime: SystemTime::now(),
-                uid: 1000,
-                gid: 1000,
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
+                ino, size: 0, blocks: 0, kind: FileType::Directory, perm: 0o755, nlink: 2,
+                uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
+                atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(),
             });
         }
 
-        let path_str = path.to_string_lossy().to_string();
+        let path_str = path.to_string_lossy();
+        let url = format!("{}/attr/{}", self.base_url, path_str); // <-- CHIAMA L'ENDPOINT ATTR
 
-        // prova rapida nella cache locale
-        let size = {
-            let cache_guard = FILE_SIZES.lock().unwrap();
-            cache_guard.get(&path_str).cloned()
-        }.unwrap_or_else(|| {
-            // Se non in cache: fai HEAD con timeout breve; fallback rapido se fallisce.
-            let url = format!("{}/files/{}", self.base_url, path_str);
-            let mut size: u64 = 0;
+        let resp = self.client.get(&url)
+            .timeout(Duration::from_secs(3))
+            .send()?;
 
-            // HEAD con timeout 1s (rapido)
-            if let Ok(resp) = self.client.head(&url).timeout(Duration::from_secs(1)).send() {
-                size = resp.headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-            }
+        if !resp.status().is_success() {
+            // Se non trova il file (404), restituisce un errore
+            return Err(From::from("File not found on remote or server error"));
+        }
 
-            // fallback: GET 0-0 con timeout breve
-            if size == 0 {
-                if let Ok(get_resp) = self.client
-                    .get(&url)
-                    .header("Range", "bytes=0-0")
-                    .timeout(Duration::from_secs(1))
-                    .send()
-                {
-                    if get_resp.status().is_success() {
-                        size = get_resp.headers()
-                            .get("content-range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.split('/').nth(1))
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(1); // fallback sicuro 1 byte
-                    }
-                }
-            }
+        let meta: FileMeta = resp.json()?; // <-- Deserializza i metadati reali
 
-            // aggiorna cache locale (non blocca più di tanto)
-            let mut w = FILE_SIZES.lock().unwrap();
-            w.insert(path_str.clone(), size);
-            size
-        });
-
-        // Evitiamo operazioni HEAD aggiuntive pesanti: assumiamo file se size>0
-        let kind = if size > 0 { FileType::RegularFile } else { FileType::RegularFile };
+        // CONVERSIONE DEI DATI REALI
+        let kind = if meta.kind == "dir" { FileType::Directory } else { FileType::RegularFile };
+        
+        // **CORREZIONE CHIAVE:** Converte il timestamp Unix (secondi) in SystemTime
+        let mtime = UNIX_EPOCH + Duration::from_secs(meta.mtime_secs); 
+        let perm = meta.permissions as u16;
 
         Ok(FileAttr {
             ino,
-            size,
-            blocks: if size == 0 { 0 } else { (size + 511) / 512 },
+            size: meta.size,
+            blocks: (meta.size + 511) / 512,
             kind,
-            perm: if kind == FileType::Directory { 0o755 } else { 0o644 },
-            nlink: 1,
-            uid: 1000,
-            gid: 1000,
+            perm,
+            nlink: if kind == FileType::Directory { 2 } else { 1 },
+            uid: meta.uid,
+            gid: meta.gid,
             rdev: 0,
             flags: 0,
             blksize: 512,
             atime: SystemTime::now(),
-            mtime: SystemTime::now(),
+            mtime, // <-- ORA USA IL VALORE REALE DAL SERVER
             ctime: SystemTime::now(),
             crtime: SystemTime::now(),
         })
     }
 
-    fn get_attr_cached(&mut self, path: &Path, ino: u64) -> Result<FileAttr, reqwest::Error> {
-        let ttl_duration = Duration::from_secs(3); 
+    fn get_attr_cached(&mut self, path: &Path, ino: u64) -> Result<FileAttr, Box<dyn std::error::Error>> {
+        let ttl_duration = Duration::new(30, 0); // Usiamo un TTL più alto per le performance (30s)
         let now = SystemTime::now();
 
         {
@@ -194,7 +167,7 @@ impl RemoteFS {
             }
         }
 
-        let attr = self.fetch_attr(path, ino)?;
+        let attr = self.fetch_attr(path, ino)?; // Usa l'operatore '?' per propagare l'errore
         let expiration = now + ttl_duration;
         self.attr_cache.lock().unwrap().put(ino, (attr, expiration));
         Ok(attr)
