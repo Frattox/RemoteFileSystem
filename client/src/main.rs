@@ -447,20 +447,38 @@ impl Filesystem for RemoteFS {
 }
 
 fn main() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     let home_dir = std::env::var("HOME").expect("HOME environment variable not set");
     let mountpoint = format!("{}/remote-fs", home_dir);
-    if !std::path::Path::new(&mountpoint).exists() { fs::create_dir_all(&mountpoint).expect("Errore creando mountpoint"); }
+    if !std::path::Path::new(&mountpoint).exists() {
+        fs::create_dir_all(&mountpoint).expect("Errore creando mountpoint");
+    }
     println!("Provo a montare il filesystem su {}", mountpoint);
     let mountpoint_ctrlc = mountpoint.clone();
-
     ctrlc::set_handler(move || {
         println!("\nRicevuto Ctrl+C! Smonto il filesystem (lazy)...");
-        thread::sleep(Duration::from_millis(50));
-        let _ = Command::new("fusermount").arg("-uz").arg(&mountpoint_ctrlc).status();
-    }).expect("Errore impostando handler Ctrl+C");
+        let status = Command::new("fusermount")
+            .arg("-u")
+            .arg(&mountpoint_ctrlc)
+            .status();
 
-    let options = vec![MountOption::FSName("remotefs".to_string()), MountOption::AutoUnmount, MountOption::DefaultPermissions];
+        match status {
+            Ok(s) if s.success() => println!("Filesystem smontato correttamente"),
+            _ => println!("Smontaggio"),
+        }
+        std::process::exit(0);
+    })
+    .expect("Errore impostando handler Ctrl+C");
+
+    let options = vec![
+        MountOption::FSName("remotefs".to_string()),
+        MountOption::AutoUnmount,
+        MountOption::DefaultPermissions,
+    ];
+
     let fs = RemoteFS::new("http://localhost:8080");
+    //let fs = RemoteFS::new("http://10.52.155.204:8080");
     fuser::mount2(fs, &mountpoint, &options).unwrap();
     println!("Filesystem smontato correttamente");
 }
