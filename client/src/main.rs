@@ -10,17 +10,16 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex};
-// Importazioni aggiuntive per Caching e utility
 use lru::LruCache; 
 use std::num::NonZeroUsize;
 use std::thread;
-
 use std::fs;
 use ctrlc;
 use std::process::Command;
 use libc::{EIO, ENOENT, EEXIST, ENOTEMPTY}; 
 use lazy_static::lazy_static;
 
+// Struct per ricevere i metadati reali dal server (GET /attr)
 #[derive(Debug, Deserialize)]
 struct FileMeta {
     kind: String, 
@@ -31,35 +30,36 @@ struct FileMeta {
     gid: u32,
 }
 
-// --- Cache dimensioni file ---
+// Struct per INVIARE le modifiche dei metadati al server (POST /setattr)
+#[derive(Debug, Serialize)]
+struct SetAttrPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtime_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    atime_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>, 
+}
+
 lazy_static! {
     static ref FILE_SIZES: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
 }
 
-// Strutture per la comunicazione (semplificate)
-#[derive(Debug, Deserialize)]
-struct FileList(Vec<String>); 
-
-// Struttura del Filesystem
 #[derive(Debug)]
 struct RemoteFS {
     client: Client,
     base_url: String,
-    
-    // Mappe per la gerarchia
     ino_to_path: HashMap<u64, PathBuf>, 
     path_to_ino: HashMap<PathBuf, u64>, 
-    
     next_ino: u64,
     open_flags: Mutex<HashMap<u64, i32>>, 
-    
-    // CACHING LRU con TTL
     attr_cache: Mutex<LruCache<u64, (FileAttr, SystemTime)>>, 
 }
 
 impl RemoteFS {
     fn new(base_url: &str) -> Self {
-        // Correzione E0308: Conversione corretta
         let cache_size = NonZeroUsize::new(1000).unwrap();
         let mut fs = Self {
             client: Client::new(),
@@ -68,7 +68,6 @@ impl RemoteFS {
             path_to_ino: HashMap::new(),
             next_ino: 2, 
             open_flags: Mutex::new(HashMap::new()),
-            // Correzione E0308: Usiamo .into() per convertire NonZeroUsize in usize
             attr_cache: Mutex::new(LruCache::new(cache_size.into())),
         };
         fs.ino_to_path.insert(1, PathBuf::from("")); 
@@ -82,7 +81,6 @@ impl RemoteFS {
         } else {
             let ino = self.next_ino;
             self.next_ino += 1;
-            
             self.path_to_ino.insert(path.to_path_buf(), ino);
             self.ino_to_path.insert(ino, path.to_path_buf());
             ino
@@ -103,9 +101,8 @@ impl RemoteFS {
         self.attr_cache.lock().unwrap().pop(&ino);
     }
     
+    // Recupera i metadati REALI dal server
     fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, Box<dyn std::error::Error>> {
-        
-        // Logica per la root (ino 1) — Invariata
         if ino == 1 {
             return Ok(FileAttr {
                 ino, size: 0, blocks: 0, kind: FileType::Directory, perm: 0o755, nlink: 2,
@@ -115,23 +112,18 @@ impl RemoteFS {
         }
 
         let path_str = path.to_string_lossy();
-        let url = format!("{}/attr/{}", self.base_url, path_str); // <-- CHIAMA L'ENDPOINT ATTR
+        let url = format!("{}/attr/{}", self.base_url, path_str);
 
-        let resp = self.client.get(&url)
-            .timeout(Duration::from_secs(3))
-            .send()?;
+        let resp = self.client.get(&url).timeout(Duration::from_secs(3)).send()?;
 
         if !resp.status().is_success() {
-            // Se non trova il file (404), restituisce un errore
-            return Err(From::from("File not found on remote or server error"));
+            return Err(From::from("File not found"));
         }
 
-        let meta: FileMeta = resp.json()?; // <-- Deserializza i metadati reali
+        let meta: FileMeta = resp.json()?;
 
-        // CONVERSIONE DEI DATI REALI
         let kind = if meta.kind == "dir" { FileType::Directory } else { FileType::RegularFile };
-        
-        // **CORREZIONE CHIAVE:** Converte il timestamp Unix (secondi) in SystemTime
+        // Converte i secondi Unix dal server in SystemTime locale
         let mtime = UNIX_EPOCH + Duration::from_secs(meta.mtime_secs); 
         let perm = meta.permissions as u16;
 
@@ -147,15 +139,15 @@ impl RemoteFS {
             rdev: 0,
             flags: 0,
             blksize: 512,
-            atime: SystemTime::now(),
-            mtime, // <-- ORA USA IL VALORE REALE DAL SERVER
+            atime: SystemTime::now(), 
+            mtime, // Qui usiamo il tempo reale ricevuto dal server
             ctime: SystemTime::now(),
             crtime: SystemTime::now(),
         })
     }
 
     fn get_attr_cached(&mut self, path: &Path, ino: u64) -> Result<FileAttr, Box<dyn std::error::Error>> {
-        let ttl_duration = Duration::new(30, 0); // Usiamo un TTL più alto per le performance (30s)
+        let ttl_duration = Duration::new(10, 0); 
         let now = SystemTime::now();
 
         {
@@ -167,7 +159,7 @@ impl RemoteFS {
             }
         }
 
-        let attr = self.fetch_attr(path, ino)?; // Usa l'operatore '?' per propagare l'errore
+        let attr = self.fetch_attr(path, ino)?;
         let expiration = now + ttl_duration;
         self.attr_cache.lock().unwrap().put(ino, (attr, expiration));
         Ok(attr)
@@ -183,11 +175,8 @@ impl RemoteFS {
 }
 
 impl Filesystem for RemoteFS {
-    
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        let ttl = Duration::new(3, 0); 
-        
-        // Correzione E0502: Creiamo una PathBuf di proprietà per non mantenere il prestito.
+        let ttl = Duration::new(10, 0); 
         let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
             Some(p) => p,
             None => { reply.error(ENOENT); return; }
@@ -200,13 +189,11 @@ impl Filesystem for RemoteFS {
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let ttl = Duration::new(3, 0);
-        
+        let ttl = Duration::new(10, 0);
         let parent_path = match self.get_path_by_ino(parent) {
             Some(p) => p,
             None => { reply.error(ENOENT); return; }
         };
-        
         let child_name = name.to_string_lossy();
         let child_path = parent_path.join(&*child_name);
         let ino = self.get_ino_for_path(&child_path); 
@@ -217,47 +204,23 @@ impl Filesystem for RemoteFS {
         }
     }
 
-    fn readdir(
-        &mut self,
-        _req: &Request,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
-        mut reply: ReplyDirectory,
-    ) {
-        // copia la PathBuf (evita borrow su self)
+    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
         let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
             Some(p) => p,
             None => { reply.error(ENOENT); return; }
         };
+        let parent_ino = if ino == 1 { 1 } else { path.parent().and_then(|p| self.path_to_ino.get(p)).copied().unwrap_or(1) };
 
-        // parent ino
-        let parent_ino = if ino == 1 {
-            1
-        } else {
-            path.parent()
-                .and_then(|p| self.path_to_ino.get(p))
-                .copied()
-                .unwrap_or(1)
-        };
-
-        // sempre forniamo . e ..
         let mut entries: Vec<(u64, String, FileType)> = vec![
             (ino, ".".to_string(), FileType::Directory),
             (parent_ino, "..".to_string(), FileType::Directory),
         ];
 
-        // prova rapida a ottenere la lista remota con timeout corto
-        if let Ok(resp) = self.client
-            .get(format!("{}/list/{}", self.base_url, path.to_string_lossy()))
-            .timeout(Duration::from_secs(1))
-            .send()
-        {
+        if let Ok(resp) = self.client.get(format!("{}/list/{}", self.base_url, path.to_string_lossy())).timeout(Duration::from_secs(1)).send() {
             if resp.status().is_success() {
                 if let Ok(files) = resp.json::<Vec<String>>() {
                     for name in files {
                         let child_path = path.join(&name);
-                        // copia il path per passare a get_ino_for_path
                         let ino_child = self.get_ino_for_path(&child_path);
                         entries.push((ino_child, name, FileType::RegularFile));
                     }
@@ -265,60 +228,87 @@ impl Filesystem for RemoteFS {
             }
         }
 
-        // riempi la directory rispettando offset
         for (i, (e_ino, name, kind)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(e_ino, (i + 1) as i64, kind, name) {
-                break;
-            }
+            if reply.add(e_ino, (i + 1) as i64, kind, name) { break; }
         }
-
         reply.ok();
     }
     
-    fn read(
-        &mut self,
-        _req: &Request,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
-        size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        reply: ReplyData,
-    ) {
+    fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyData) {
         let path = match self.get_path_by_ino(ino) {
             Some(p) => p.to_string_lossy().to_string(),
             None => { reply.error(ENOENT); return; }
         };
-
         let start = offset as u64;
         let end = start + size as u64 - 1;
-
         let url = format!("{}/files/{}", self.base_url, path);
 
-        match self.client.get(&url)
-            .header("Range", format!("bytes={}-{}", start, end))
-            .send()
-            .and_then(|r| r.bytes())
-        {
+        match self.client.get(&url).header("Range", format!("bytes={}-{}", start, end)).send().and_then(|r| r.bytes()) {
             Ok(chunk) => reply.data(&chunk),
             Err(_) => reply.error(EIO),
         }
     }
     
+    // --- SETATTR CORRETTO (Compatibile fuser > 0.11) ---
     fn setattr(&mut self, _req: &Request<'_>, ino: u64, _mode: Option<u32>, _uid: Option<u32>, _gid: Option<u32>, _size: Option<u64>, _atime: Option<TimeOrNow>, _mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, _fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr) {
-        let path_owned = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let path_owned = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         let path = path_owned.as_path();
 
+        let mut payload = SetAttrPayload { mode: None, mtime_secs: None, atime_secs: None, size: None };
+        let mut needs_update = false;
+
+        // Funzione helper corretta per la versione attuale di fuser
+        let get_time_secs = |time_val: TimeOrNow| -> Option<u64> {
+            match time_val {
+                // *** CORREZIONE QUI: Specific -> SpecificTime ***
+                TimeOrNow::SpecificTime(t) => t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
+                TimeOrNow::Now => SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
+            }
+        };
+
+        // 1. Gestione Dimensione (_size)
         if let Some(new_size) = _size {
             let url = format!("{}/files/{}?offset={}", self.base_url, path.to_string_lossy(), new_size);
             let _ = self.client.put(&url).body(Vec::new()).send();
             self.update_file_size(path, 0, new_size);
         }
 
+        // 2. Gestione Permessi
+        if let Some(mode) = _mode {
+            payload.mode = Some(mode);
+            needs_update = true;
+        }
+
+        // 3. Gestione MTIME (Ultima Modifica)
+        if let Some(time_val) = _mtime {
+            if let Some(secs) = get_time_secs(time_val) {
+                payload.mtime_secs = Some(secs);
+                needs_update = true;
+            }
+        }
+
+        // 4. Gestione ATIME (Ultimo Accesso)
+        if let Some(time_val) = _atime {
+            if let Some(secs) = get_time_secs(time_val) {
+                payload.atime_secs = Some(secs);
+                needs_update = true;
+            }
+        }
+
+        // 5. Invia la richiesta POST se ci sono aggiornamenti
+        if needs_update {
+            let url = format!("{}/setattr/{}", self.base_url, path.to_string_lossy());
+            let _ = self.client.post(&url).json(&payload).send();
+        }
+
+        // Invalida la cache e risponde con gli attributi freschi
         self.invalidate_cache(ino);
-        let ttl = Duration::new(3, 0); 
-        match self.get_attr_cached(path, ino) {
+        let ttl = Duration::new(0, 0); 
+        
+        match self.fetch_attr(path, ino) {
             Ok(attr) => reply.attr(&ttl, &attr),
             Err(_) => reply.error(ENOENT),
         }
@@ -327,12 +317,7 @@ impl Filesystem for RemoteFS {
     fn write(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, mut offset: i64, data: &[u8], _flags: u32, _lock_owner: i32, _context: Option<u64>, reply: ReplyWrite) {
         let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         const O_APPEND: i32 = 0x400;
-
-        // Risolto borrow E0502 copiando il valore
-        let append_flag = {
-            let guard = self.open_flags.lock().unwrap();
-            guard.get(&ino).cloned()
-        };
+        let append_flag = { self.open_flags.lock().unwrap().get(&ino).cloned() };
 
         if let Some(flags) = append_flag {
             if flags & O_APPEND != 0 {
@@ -352,38 +337,18 @@ impl Filesystem for RemoteFS {
         }
     }
 
-
-    fn create(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
-        name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
-        reply: ReplyCreate,
-    ) {
-        let parent_path = match self.get_path_by_ino(parent) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
-        
+    fn create(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, _mode: u32, _umask: u32, _flags: i32, reply: ReplyCreate) {
+        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         let child_name = name.to_string_lossy();
         let full_path = parent_path.join(&*child_name);
-        
         let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy());
         let ino = self.get_ino_for_path(&full_path);
 
         match self.client.put(&url).body("").send() {
             Ok(resp) => {
-                let ttl = Duration::new(3, 0); 
-                if resp.status().as_u16() == 409 { 
-                    reply.error(EEXIST);
-                    return;
-                }
-                
+                let ttl = Duration::new(1, 0); 
+                if resp.status().as_u16() == 409 { reply.error(EEXIST); return; }
                 self.invalidate_cache(parent);
-                
                 let full_path_owned = full_path.to_path_buf();
                 match self.get_attr_cached(&full_path_owned, ino) {
                     Ok(attr) => reply.created(&ttl, &attr, 0, 0, 0),
@@ -394,43 +359,20 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    fn rename(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
-        name: &OsStr,
-        newparent: u64,
-        newname: &OsStr,
-        _flags: u32,
-        reply: ReplyEmpty,
-    ) {
-        // 1. Costruisci i vecchi e nuovi percorsi completi
-        let old_parent_path = match self.get_path_by_ino(parent) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
-        let new_parent_path = match self.get_path_by_ino(newparent) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
-
+    fn rename(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, newparent: u64, newname: &OsStr, _flags: u32, reply: ReplyEmpty) {
+        let old_parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let new_parent_path = match self.get_path_by_ino(newparent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         let old_path = old_parent_path.join(name);
         let new_path = new_parent_path.join(newname);
-        
         let old_path_str = old_path.to_string_lossy();
         let new_path_str = new_path.to_string_lossy();
-
         let url = format!("{}/rename/{}/{}", self.base_url, old_path_str, new_path_str);
 
-        // 2. Chiama l'API Rename (richiede implementazione lato server)
         match self.client.post(&url).send() {
             Ok(resp) if resp.status().is_success() => {
-                // 3. Aggiorna la cache del client (cruciale!)
                 if let Some(ino) = self.path_to_ino.remove(&old_path) {
                     self.path_to_ino.insert(new_path.clone(), ino);
                     self.ino_to_path.insert(ino, new_path); 
-                    
-                    // Invalida anche la cache del vecchio e nuovo genitore
                     self.invalidate_cache(parent);
                     self.invalidate_cache(newparent);
                 }
@@ -442,10 +384,7 @@ impl Filesystem for RemoteFS {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let parent_path = match self.get_path_by_ino(parent) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
+        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         let full_path = parent_path.join(name);
         let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy());
 
@@ -459,19 +398,8 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    fn mkdir(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
-        name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        reply: ReplyEntry,
-    ) {
-        let parent_path = match self.get_path_by_ino(parent) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
+    fn mkdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
+        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         let full_path = parent_path.join(name);
         let url = format!("{}/mkdir/{}", self.base_url, full_path.to_string_lossy());
         let ino = self.get_ino_for_path(&full_path);
@@ -480,14 +408,9 @@ impl Filesystem for RemoteFS {
             Ok(resp) if resp.status().is_success() => {
                 let ttl = Duration::new(3, 0);
                 self.invalidate_cache(parent); 
-                
                 let full_path_owned = full_path.to_path_buf();
                 match self.get_attr_cached(&full_path_owned, ino) {
-                    Ok(mut attr) => {
-                        // Forziamo il tipo Directory qui, dato che l'abbiamo appena creata.
-                        attr.kind = FileType::Directory; 
-                        reply.entry(&ttl, &attr, 0)
-                    },
+                    Ok(mut attr) => { attr.kind = FileType::Directory; reply.entry(&ttl, &attr, 0) },
                     Err(_) => reply.error(EIO),
                 }
             }
@@ -497,10 +420,7 @@ impl Filesystem for RemoteFS {
     }
     
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let parent_path = match self.get_path_by_ino(parent) {
-            Some(p) => p,
-            None => { reply.error(ENOENT); return; }
-        };
+        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         let full_path = parent_path.join(name);
         let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy()); 
 
@@ -510,11 +430,7 @@ impl Filesystem for RemoteFS {
                     self.invalidate_cache(parent);
                     self.remove_entry_by_path(&full_path);
                     reply.ok();
-                } else if resp.status().as_u16() == 409 { 
-                    reply.error(ENOTEMPTY);
-                } else {
-                    reply.error(EIO);
-                }
+                } else if resp.status().as_u16() == 409 { reply.error(ENOTEMPTY); } else { reply.error(EIO); }
             }
             _ => reply.error(EIO), 
         }
@@ -531,39 +447,20 @@ impl Filesystem for RemoteFS {
 }
 
 fn main() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    
     let home_dir = std::env::var("HOME").expect("HOME environment variable not set");
     let mountpoint = format!("{}/remote-fs", home_dir);
-
-    if !std::path::Path::new(&mountpoint).exists() {
-        fs::create_dir_all(&mountpoint).expect("Errore creando mountpoint");
-    }
-
+    if !std::path::Path::new(&mountpoint).exists() { fs::create_dir_all(&mountpoint).expect("Errore creando mountpoint"); }
     println!("Provo a montare il filesystem su {}", mountpoint);
-
     let mountpoint_ctrlc = mountpoint.clone();
 
     ctrlc::set_handler(move || {
         println!("\nRicevuto Ctrl+C! Smonto il filesystem (lazy)...");
         thread::sleep(Duration::from_millis(50));
-        let _ = Command::new("fusermount")
-            .arg("-uz") 
-            .arg(&mountpoint_ctrlc)
-            .status();
-    })
-    .expect("Errore impostando handler Ctrl+C");
+        let _ = Command::new("fusermount").arg("-uz").arg(&mountpoint_ctrlc).status();
+    }).expect("Errore impostando handler Ctrl+C");
 
-    let options = vec![
-        MountOption::FSName("remotefs".to_string()),
-        MountOption::AutoUnmount,
-        MountOption::DefaultPermissions,
-    ];
-
+    let options = vec![MountOption::FSName("remotefs".to_string()), MountOption::AutoUnmount, MountOption::DefaultPermissions];
     let fs = RemoteFS::new("http://localhost:8080");
-
     fuser::mount2(fs, &mountpoint, &options).unwrap();
-
     println!("Filesystem smontato correttamente");
 }

@@ -1,20 +1,20 @@
-use tiny_http::{Server, Response, Method, Header, Request}; // AGGIUNTO Request
+use tiny_http::{Server, Response, Method, Header, Request};
 use std::path::{Path, PathBuf};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions}; // Aggiunto Permissions qui
 use std::io::{self, Read, Write, Seek, SeekFrom};
-use std::os::unix::fs::{FileExt, OpenOptionsExt, MetadataExt, PermissionsExt}; // AGGIUNTO PermissionsExt
-use std::time::{SystemTime, UNIX_EPOCH, Duration}; // AGGIUNTO Duration
+use std::os::unix::fs::{FileExt, OpenOptionsExt, MetadataExt, PermissionsExt}; 
+use std::time::{SystemTime, UNIX_EPOCH, Duration};
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
-use serde_json; // Importazione necessaria per la serializzazione JSON
-extern crate filetime; // Necessario per impostare mtime
-use std::fs::Permissions; // Necessario per PermissionsExt::from_mode
+use serde_json; 
+extern crate filetime; 
+use filetime::FileTime; // Importiamo FileTime per usarlo in setattr
 
 // --- STRUTTURE METADATI ---
 
-#[derive(Debug, Serialize, Deserialize)] // Aggiunto Deserialize per SetAttrRequest
+#[derive(Debug, Serialize, Deserialize)]
 struct FileMeta {
-    kind: String, // "file" o "dir"
+    kind: String,
     size: u64,
     mtime_secs: u64,
     permissions: u32,
@@ -22,15 +22,17 @@ struct FileMeta {
     gid: u32,
 }
 
-// NUOVO: Struct per ricevere le modifiche agli attributi (da setattr)
+// Struct per ricevere le modifiche agli attributi (da setattr del client)
 #[derive(Debug, Deserialize)]
 struct SetAttrRequest {
     mode: Option<u32>,
     mtime_secs: Option<u64>,
+    atime_secs: Option<u64>, // Aggiunto supporto anche per atime se il client lo manda
 }
 
 impl FileMeta {
-    // CORREZIONE: Accetta &std::fs::Metadata (la struct), non il trait MetadataExt.
+    // CORREZIONE IMPORTANTE: Il tipo deve essere &fs::Metadata (la struct), 
+    // non MetadataExt (il trait).
     fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         
         let mtime_secs = metadata.modified()
@@ -43,9 +45,9 @@ impl FileMeta {
             kind: if metadata.is_dir() { "dir".to_string() } else { "file".to_string() },
             size: metadata.len(),
             mtime_secs,
-            permissions: metadata.mode(), // Funziona grazie a MetadataExt
-            uid: metadata.uid(), // Funziona grazie a MetadataExt
-            gid: metadata.gid(), // Funziona grazie a MetadataExt
+            permissions: metadata.mode(), // Funziona grazie al trait MetadataExt importato
+            uid: metadata.uid(),
+            gid: metadata.gid(),
         }
     }
 }
@@ -70,14 +72,12 @@ fn extract_offset(url: &str) -> usize {
         .unwrap_or(0)
 }
 
-// NOTA: La firma usa tiny_http::Request
 fn respond_error(request: Request, status_code: u16, message: &str) {
     let response = Response::from_string(message.to_string())
         .with_status_code(status_code);
     let _ = request.respond(response);
 }
 
-// Funzione per rispondere con JSON
 fn respond_json<T: Serialize>(request: Request, data: &T) {
     let json_data = match serde_json::to_string(data) {
         Ok(j) => j,
@@ -92,16 +92,16 @@ fn respond_json<T: Serialize>(request: Request, data: &T) {
     let _ = request.respond(response);
 }
 
-
 fn main() {
     let _ = fs::remove_dir_all(STORAGE_ROOT); 
     fs::create_dir_all(STORAGE_ROOT).expect("Errore creando la root di storage.");
     
-    // Inizializzazione: Fissa un mtime nel passato per testare la persistenza
+    // Inizializzazione: Fissa un mtime nel passato per verificare che non sia "now()"
     let file1_path = get_real_path("file1.txt");
     let _ = fs::write(&file1_path, "Contenuto iniziale 1\n");
-    let past_time = SystemTime::now() - Duration::from_secs(3600 * 10); // 10 ore fa
-    let _ = filetime::set_file_mtime(&file1_path, filetime::FileTime::from_system_time(past_time));
+    // Imposta data a 10 ore fa
+    let past_time = SystemTime::now() - Duration::from_secs(3600 * 10); 
+    let _ = filetime::set_file_mtime(&file1_path, FileTime::from_system_time(past_time));
     
     let _ = fs::create_dir(get_real_path("cartella_esempio"));
     
@@ -112,7 +112,7 @@ fn main() {
         let url = request.url().to_string();
         let method = request.method();
         
-        println!("Received request: {} {}", method, url);
+        println!("Received: {} {}", method, url);
         let _ = io::stdout().flush(); 
         
         let mut parts = url.strip_prefix('/').unwrap_or("").splitn(2, '/');
@@ -120,7 +120,7 @@ fn main() {
         let path_with_query = parts.next().unwrap_or("");
         let path = path_with_query.split('?').next().unwrap_or(path_with_query);
 
-        // --- ENDPOINT: GET /attr/<path> (RISOLVE IL PROBLEMA MTIME) ---
+        // --- GET /attr/<path> (Legge i metadati reali) ---
         if *method == Method::Get && operation == "attr" {
             let real_path = get_real_path(path);
             match fs::metadata(&real_path) {
@@ -134,7 +134,7 @@ fn main() {
             }
         }
         
-        // --- ENDPOINT: POST /setattr/<path> (PERMESSI/MOMENTO) ---
+        // --- POST /setattr/<path> (Scrive i metadati reali) ---
         else if *method == Method::Post && operation == "setattr" {
             let real_path = get_real_path(path);
             
@@ -154,23 +154,29 @@ fn main() {
 
             // 1. Imposta i permessi (mode)
             if let Some(mode) = req_data.mode {
-                // PermissionsExt::from_mode è ora visibile
+                // Permissions::from_mode disponibile grazie a PermissionsExt
                 if let Err(_) = fs::set_permissions(&real_path, Permissions::from_mode(mode)) {
                     respond_error(request, 500, "Failed to set permissions");
                     continue;
                 }
             }
             
-            // 2. Imposta mtime
+            // 2. Imposta mtime (Modifica)
             if let Some(mtime_secs) = req_data.mtime_secs {
                 let mtime = UNIX_EPOCH + Duration::from_secs(mtime_secs);
-                let _ = filetime::set_file_mtime(&real_path, filetime::FileTime::from_system_time(mtime));
+                let _ = filetime::set_file_mtime(&real_path, FileTime::from_system_time(mtime));
+            }
+
+            // 3. Imposta atime (Accesso) - Opzionale ma utile
+            if let Some(atime_secs) = req_data.atime_secs {
+                let atime = UNIX_EPOCH + Duration::from_secs(atime_secs);
+                let _ = filetime::set_file_atime(&real_path, FileTime::from_system_time(atime));
             }
             
             let _ = request.respond(Response::from_string("OK").with_status_code(200));
         }
 
-        // --- ENDPOINT: GET /list/<path> ---
+        // --- GET /list/<path> ---
         else if *method == Method::Get && operation == "list" {
             let real_path = get_real_path(path);
             let mut list: Vec<String> = Vec::new();
@@ -185,7 +191,7 @@ fn main() {
             }
         }
         
-        // --- ENDPOINT: HEAD /files/<path> ---
+        // --- HEAD /files/<path> ---
         else if *method == Method::Head && operation == "files" {
             let real_path = get_real_path(path);
             if let Ok(metadata) = fs::metadata(&real_path) {
@@ -201,7 +207,7 @@ fn main() {
             }
         }
 
-        // --- ENDPOINT: GET /files/<path> (Range Read) ---
+        // --- GET /files/<path> (READ) ---
         else if *method == Method::Get && operation == "files" {
             let real_path = get_real_path(path);
             let metadata = match fs::metadata(&real_path) { Ok(m) => m, Err(_) => { respond_error(request, 404, "File not found"); continue; } };
@@ -255,7 +261,7 @@ fn main() {
             let _ = request.respond(response);
         }
 
-        // --- ENDPOINT: PUT /files/<path> (Write/Truncate) ---
+        // --- PUT /files/<path> (WRITE/TRUNCATE) ---
         else if *method == Method::Put && operation == "files" {
             let real_path = get_real_path(path);
             let offset = extract_offset(&path_with_query);
@@ -266,7 +272,7 @@ fn main() {
                 continue;
             }
 
-            // Gestione Truncate/Set_len (usata da setattr)
+            // Gestione Truncate/Set_len
             if content_bytes.is_empty() {
                  let mut file = match OpenOptions::new().write(true).create(true).open(&real_path) {
                     Ok(f) => f,
@@ -304,7 +310,7 @@ fn main() {
             }
         }
 
-        // --- ENDPOINT: DELETE /files/<path> ---
+        // --- DELETE /files/<path> ---
         else if *method == Method::Delete && operation == "files" {
             let real_path = get_real_path(path);
             
@@ -324,7 +330,7 @@ fn main() {
             }
         }
 
-        // --- ENDPOINT: POST /mkdir/<path> ---
+        // --- POST /mkdir/<path> ---
         else if *method == Method::Post && operation == "mkdir" {
             let real_path = get_real_path(path);
             
@@ -339,7 +345,7 @@ fn main() {
             }
         }
 
-        // --- ENDPOINT: POST /rename/<old>/<new> ---
+        // --- POST /rename/<old>/<new> ---
         else if *method == Method::Post && operation == "rename" {
             let mut paths = path.splitn(2, '/');
             let old_path_str = paths.next().unwrap_or("");
