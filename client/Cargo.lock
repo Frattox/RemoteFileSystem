@@ -124,7 +124,6 @@ dependencies = [
 ]
 
 [[package]]
-<<<<<<< HEAD
 name = "daemonize"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -134,12 +133,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "dispatch"
-version = "0.2.0"
-=======
 name = "dispatch2"
 version = "0.3.0"
->>>>>>> c037f27e1c0d0a72f72cb1e233e580e0054b6b5e
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89a09f22a6c6069a18470eb92d2298acf25463f14256d24778e1230d789a2aec"
 dependencies = [
