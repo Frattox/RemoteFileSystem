@@ -4,7 +4,6 @@ use std::fs::{self, File, OpenOptions, Permissions}; // Aggiunto Permissions qui
 use std::io::{self, Read, Write, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, MetadataExt, PermissionsExt}; 
 use std::time::{SystemTime, UNIX_EPOCH, Duration};
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json; 
 extern crate filetime; 
@@ -93,15 +92,12 @@ fn respond_json<T: Serialize>(request: Request, data: &T) {
 }
 
 fn main() {
-    let _ = fs::remove_dir_all(STORAGE_ROOT); 
+    //let _ = fs::remove_dir_all(STORAGE_ROOT);
     fs::create_dir_all(STORAGE_ROOT).expect("Errore creando la root di storage.");
     
     // Inizializzazione: Fissa un mtime nel passato per verificare che non sia "now()"
     let file1_path = get_real_path("file1.txt");
     let _ = fs::write(&file1_path, "Contenuto iniziale 1\n");
-    // Imposta data a 10 ore fa
-    let past_time = SystemTime::now() - Duration::from_secs(3600 * 10); 
-    let _ = filetime::set_file_mtime(&file1_path, FileTime::from_system_time(past_time));
     
     let _ = fs::create_dir(get_real_path("cartella_esempio"));
     

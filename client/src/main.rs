@@ -18,6 +18,8 @@ use ctrlc;
 use std::process::Command;
 use libc::{EIO, ENOENT, EEXIST, ENOTEMPTY}; 
 use lazy_static::lazy_static;
+use std::fs::File;
+use daemonize::Daemonize;
 
 // Struct per ricevere i metadati reali dal server (GET /attr)
 #[derive(Debug, Deserialize)]
@@ -189,7 +191,7 @@ impl Filesystem for RemoteFS {
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let ttl = Duration::new(10, 0);
+        let ttl: Duration = Duration::new(10, 0);
         let parent_path = match self.get_path_by_ino(parent) {
             Some(p) => p,
             None => { reply.error(ENOENT); return; }
@@ -229,7 +231,7 @@ impl Filesystem for RemoteFS {
         }
 
         for (i, (e_ino, name, kind)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(e_ino, (i + 1) as i64, kind, name) { break; }
+            if reply.add(e_ino, (i + 1) as i64, kind, name) { break; } // per evitare overflow del buffer
         }
         reply.ok();
     }
@@ -316,7 +318,7 @@ impl Filesystem for RemoteFS {
 
     fn write(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, mut offset: i64, data: &[u8], _flags: u32, _lock_owner: i32, _context: Option<u64>, reply: ReplyWrite) {
         let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { Some(p) => p, None => { reply.error(ENOENT); return; } };
-        const O_APPEND: i32 = 0x400;
+        const O_APPEND: i32 = 0x400; //costante standard Unix per modalità Append
         let append_flag = { self.open_flags.lock().unwrap().get(&ino).cloned() };
 
         if let Some(flags) = append_flag {
@@ -383,6 +385,7 @@ impl Filesystem for RemoteFS {
         }
     }
 
+    //rm
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
         let full_path = parent_path.join(name);
@@ -447,20 +450,58 @@ impl Filesystem for RemoteFS {
 }
 
 fn main() {
+    // 1. Preparazione delle risorse e dei percorsi
     let home_dir = std::env::var("HOME").expect("HOME environment variable not set");
     let mountpoint = format!("{}/remote-fs", home_dir);
+    
+    // File di log (devono essere creati PRIMA della daemonizzazione)
+    let stdout_log = File::create(format!("/tmp/remotefs.out")).unwrap();
+    let stderr_log = File::create(format!("/tmp/remotefs.err")).unwrap();
+    
     if !std::path::Path::new(&mountpoint).exists() { fs::create_dir_all(&mountpoint).expect("Errore creando mountpoint"); }
-    println!("Provo a montare il filesystem su {}", mountpoint);
-    let mountpoint_ctrlc = mountpoint.clone();
+    
+    let daemonize = Daemonize::new()
+        .pid_file("/tmp/remotefs.pid") 
+        .chown_pid_file(true)
+        .working_directory("/tmp") 
+        .stdout(stdout_log) 
+        .stderr(stderr_log); 
 
-    ctrlc::set_handler(move || {
-        println!("\nRicevuto Ctrl+C! Smonto il filesystem (lazy)...");
-        thread::sleep(Duration::from_millis(50));
-        let _ = Command::new("fusermount").arg("-uz").arg(&mountpoint_ctrlc).status();
-    }).expect("Errore impostando handler Ctrl+C");
+    // 2. Avvio della Daemonizzazione
+    match daemonize.start() {
+        Ok(_) => {
+            // --- INIZIO ESECUZIONE DEL PROCESSO DEMONE (BACKGROUND) ---
+            
+            // 2.1 Log di successo (scrive solo nel file /tmp/remotefs.out)
+            println!("Successo! Il client ora gira in background.");
+            println!("Provo a montare il filesystem su {}", mountpoint);
+            
+            let mountpoint_ctrlc = mountpoint.clone();
 
-    let options = vec![MountOption::FSName("remotefs".to_string()), MountOption::AutoUnmount, MountOption::DefaultPermissions];
-    let fs = RemoteFS::new("http://localhost:8080");
-    fuser::mount2(fs, &mountpoint, &options).unwrap();
-    println!("Filesystem smontato correttamente");
+            // 2.2 Imposta l'handler per lo spegnimento pulito
+            ctrlc::set_handler(move || {
+                // Questa riga andrà nei log del demone
+                println!("\nRicevuto segnale di stop! Smonto il filesystem (lazy)...");
+                thread::sleep(Duration::from_millis(50));
+                let _ = Command::new("fusermount").arg("-uz").arg(&mountpoint_ctrlc).status();
+            }).expect("Errore impostando handler Ctrl+C");
+
+            // 2.3 Montaggio del Filesystem
+            let options = vec![MountOption::FSName("remotefs".to_string()), MountOption::AutoUnmount, MountOption::DefaultPermissions];
+            let fs = RemoteFS::new("http://localhost:8080");
+            
+            // Questo blocca il demone finché non viene smontato
+            fuser::mount2(fs, &mountpoint, &options).unwrap();
+            
+            // Log finale dopo lo smontaggio
+            println!("Filesystem smontato correttamente");
+
+            // --- FINE ESECUZIONE DEL PROCESSO DEMONE ---
+        },
+        Err(e) => {
+            // Esecuzione fallita nel processo padre (scrive sul terminale)
+            eprintln!("Errore critico durante la daemonizzazione: {}", e);
+            return;
+        },
+    }
 }
