@@ -21,7 +21,7 @@ use lazy_static::lazy_static;
 use std::fs::File;
 use daemonize::Daemonize;
 
-// Struct per ricevere i metadati reali dal server (GET /attr)
+// struct per ricevere i metadati dal server (GET /attr)
 #[derive(Debug, Deserialize)]
 struct FileMeta {
     kind: String, 
@@ -32,7 +32,7 @@ struct FileMeta {
     gid: u32,
 }
 
-// Struct per INVIARE le modifiche dei metadati al server (POST /setattr)
+// struct per inviare le modifiche dei metadati al server (POST /setattr)
 #[derive(Debug, Serialize)]
 struct SetAttrPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,8 +103,9 @@ impl RemoteFS {
         self.attr_cache.lock().unwrap().pop(&ino);
     }
     
-    // Recupera i metadati REALI dal server
+    // recupera i metadati dal server
     fn fetch_attr(&self, path: &Path, ino: u64) -> Result<FileAttr, Box<dyn std::error::Error>> {
+        // se ino == 1, è la root e quindi ritorna attributi fissi senza fare richiesta al server
         if ino == 1 {
             return Ok(FileAttr {
                 ino, size: 0, blocks: 0, kind: FileType::Directory, perm: 0o755, nlink: 2,
@@ -113,7 +114,7 @@ impl RemoteFS {
             });
         }
 
-        let path_str = path.to_string_lossy();
+        let path_str = path.to_string_lossy(); //converte il Path in stringa
         let url = format!("{}/attr/{}", self.base_url, path_str);
 
         let resp = self.client.get(&url).timeout(Duration::from_secs(3)).send()?;
@@ -125,7 +126,7 @@ impl RemoteFS {
         let meta: FileMeta = resp.json()?;
 
         let kind = if meta.kind == "dir" { FileType::Directory } else { FileType::RegularFile };
-        // Converte i secondi Unix dal server in SystemTime locale
+        // converte i secondi Unix dal server in SystemTime locale
         let mtime = UNIX_EPOCH + Duration::from_secs(meta.mtime_secs); 
         let perm = meta.permissions as u16;
 
@@ -170,7 +171,8 @@ impl RemoteFS {
     fn update_file_size(&self, path: &Path, offset: u64, bytes_written: u64) {
         let path_str = path.to_string_lossy().to_string();
         let mut cache = FILE_SIZES.lock().unwrap();
-        let current = cache.get(&path_str).cloned().unwrap_or(0);
+        let current = cache.get(&path_str).cloned().unwrap_or(0); // 0 se non esiste ancora
+        // posso scrivere oltre la fine del file o anche in mezzo, dipende dall'offset
         let new_size = std::cmp::max(current, offset + bytes_written);
         cache.insert(path_str, new_size);
     }
@@ -185,11 +187,12 @@ impl Filesystem for RemoteFS {
         };
 
         match self.get_attr_cached(&path, ino) {
-            Ok(attr) => reply.attr(&ttl, &attr),
+            Ok(attr) => reply.attr(&ttl, &attr),  //invio a FUSE gli attributi (FileAttr)
             Err(_) => reply.error(ENOENT),
         }
     }
 
+    // chiamato quando il kernel vuole scoprire se un file esiste in una directory.
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let ttl: Duration = Duration::new(10, 0);
         let parent_path = match self.get_path_by_ino(parent) {
@@ -231,7 +234,8 @@ impl Filesystem for RemoteFS {
         }
 
         for (i, (e_ino, name, kind)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(e_ino, (i + 1) as i64, kind, name) { break; } // per evitare overflow del buffer
+            // fuse ha un limite sul numero di entry che può inviare in una singola risposta
+            if reply.add(e_ino, (i + 1) as i64, kind, name) { break; } // per evitare overflow del buffer quando torna true è pieno
         }
         reply.ok();
     }
@@ -251,7 +255,6 @@ impl Filesystem for RemoteFS {
         }
     }
     
-    // --- SETATTR CORRETTO (Compatibile fuser > 0.11) ---
     fn setattr(&mut self, _req: &Request<'_>, ino: u64, _mode: Option<u32>, _uid: Option<u32>, _gid: Option<u32>, _size: Option<u64>, _atime: Option<TimeOrNow>, _mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, _fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr) {
         let path_owned = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { 
             Some(p) => p, 
@@ -262,29 +265,27 @@ impl Filesystem for RemoteFS {
         let mut payload = SetAttrPayload { mode: None, mtime_secs: None, atime_secs: None, size: None };
         let mut needs_update = false;
 
-        // Funzione helper corretta per la versione attuale di fuser
         let get_time_secs = |time_val: TimeOrNow| -> Option<u64> {
             match time_val {
-                // *** CORREZIONE QUI: Specific -> SpecificTime ***
                 TimeOrNow::SpecificTime(t) => t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
                 TimeOrNow::Now => SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
             }
         };
 
-        // 1. Gestione Dimensione (_size)
+        // gestione dimensione file (truncate)
         if let Some(new_size) = _size {
             let url = format!("{}/files/{}?offset={}", self.base_url, path.to_string_lossy(), new_size);
             let _ = self.client.put(&url).body(Vec::new()).send();
             self.update_file_size(path, 0, new_size);
         }
 
-        // 2. Gestione Permessi
+        // gestione permessi (chmod)
         if let Some(mode) = _mode {
             payload.mode = Some(mode);
             needs_update = true;
         }
 
-        // 3. Gestione MTIME (Ultima Modifica)
+        // gestione mtime (ultima modifica, touch file)
         if let Some(time_val) = _mtime {
             if let Some(secs) = get_time_secs(time_val) {
                 payload.mtime_secs = Some(secs);
@@ -292,7 +293,7 @@ impl Filesystem for RemoteFS {
             }
         }
 
-        // 4. Gestione ATIME (Ultimo Accesso)
+        // gestione atime (ultimo accesso)
         if let Some(time_val) = _atime {
             if let Some(secs) = get_time_secs(time_val) {
                 payload.atime_secs = Some(secs);
@@ -300,15 +301,15 @@ impl Filesystem for RemoteFS {
             }
         }
 
-        // 5. Invia la richiesta POST se ci sono aggiornamenti
+        // invia la richiesta POST se ci sono aggiornamenti
         if needs_update {
             let url = format!("{}/setattr/{}", self.base_url, path.to_string_lossy());
             let _ = self.client.post(&url).json(&payload).send();
         }
 
-        // Invalida la cache e risponde con gli attributi freschi
+        // invalida la cache e risponde con gli attributi freschi
         self.invalidate_cache(ino);
-        let ttl = Duration::new(0, 0); 
+        let ttl = Duration::new(0, 0); // attributi freschi, non tenere in cache
         
         match self.fetch_attr(path, ino) {
             Ok(attr) => reply.attr(&ttl, &attr),
@@ -317,12 +318,16 @@ impl Filesystem for RemoteFS {
     }
 
     fn write(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, mut offset: i64, data: &[u8], _flags: u32, _lock_owner: i32, _context: Option<u64>, reply: ReplyWrite) {
-        let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         const O_APPEND: i32 = 0x400; //costante standard Unix per modalità Append
         let append_flag = { self.open_flags.lock().unwrap().get(&ino).cloned() };
 
-        if let Some(flags) = append_flag {
+        if let Some(flags) = append_flag { // controlla se il file è stato aperto in modalità append
             if flags & O_APPEND != 0 {
+                // recupera la dimensione attuale del file per calcolare l'offset di scrittura
                 offset = self.get_attr_cached(&path, ino).map(|a| a.size as i64).unwrap_or(offset);
             }
         }
@@ -340,7 +345,10 @@ impl Filesystem for RemoteFS {
     }
 
     fn create(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, _mode: u32, _umask: u32, _flags: i32, reply: ReplyCreate) {
-        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let parent_path = match self.get_path_by_ino(parent) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         let child_name = name.to_string_lossy();
         let full_path = parent_path.join(&*child_name);
         let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy());
@@ -362,8 +370,14 @@ impl Filesystem for RemoteFS {
     }
     
     fn rename(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, newparent: u64, newname: &OsStr, _flags: u32, reply: ReplyEmpty) {
-        let old_parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
-        let new_parent_path = match self.get_path_by_ino(newparent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let old_parent_path = match self.get_path_by_ino(parent) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
+        let new_parent_path = match self.get_path_by_ino(newparent) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         let old_path = old_parent_path.join(name);
         let new_path = new_parent_path.join(newname);
         let old_path_str = old_path.to_string_lossy();
@@ -387,7 +401,10 @@ impl Filesystem for RemoteFS {
 
     //rm
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let parent_path = match self.get_path_by_ino(parent) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         let full_path = parent_path.join(name);
         let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy());
 
@@ -402,7 +419,10 @@ impl Filesystem for RemoteFS {
     }
     
     fn mkdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
-        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let parent_path = match self.get_path_by_ino(parent) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         let full_path = parent_path.join(name);
         let url = format!("{}/mkdir/{}", self.base_url, full_path.to_string_lossy());
         let ino = self.get_ino_for_path(&full_path);
@@ -423,7 +443,10 @@ impl Filesystem for RemoteFS {
     }
     
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let parent_path = match self.get_path_by_ino(parent) { Some(p) => p, None => { reply.error(ENOENT); return; } };
+        let parent_path = match self.get_path_by_ino(parent) { 
+            Some(p) => p, 
+            None => { reply.error(ENOENT); return; } 
+        };
         let full_path = parent_path.join(name);
         let url = format!("{}/files/{}", self.base_url, full_path.to_string_lossy()); 
 
@@ -433,7 +456,11 @@ impl Filesystem for RemoteFS {
                     self.invalidate_cache(parent);
                     self.remove_entry_by_path(&full_path);
                     reply.ok();
-                } else if resp.status().as_u16() == 409 { reply.error(ENOTEMPTY); } else { reply.error(EIO); }
+                } else if resp.status().as_u16() == 409 { 
+                    reply.error(ENOTEMPTY); 
+                } else { 
+                    reply.error(EIO); 
+                }
             }
             _ => reply.error(EIO), 
         }
@@ -450,11 +477,10 @@ impl Filesystem for RemoteFS {
 }
 
 fn main() {
-    // 1. Preparazione delle risorse e dei percorsi
     let home_dir = std::env::var("HOME").expect("HOME environment variable not set");
     let mountpoint = format!("{}/remote-fs", home_dir);
     
-    // File di log (devono essere creati PRIMA della daemonizzazione)
+    // file di log (devono essere creati PRIMA della daemonizzazione)
     let stdout_log = File::create(format!("/tmp/remotefs.out")).unwrap();
     let stderr_log = File::create(format!("/tmp/remotefs.err")).unwrap();
     
@@ -467,39 +493,35 @@ fn main() {
         .stdout(stdout_log) 
         .stderr(stderr_log); 
 
-    // 2. Avvio della Daemonizzazione
+    // avvio della Daemonizzazione
     match daemonize.start() {
         Ok(_) => {
-            // --- INIZIO ESECUZIONE DEL PROCESSO DEMONE (BACKGROUND) ---
-            
-            // 2.1 Log di successo (scrive solo nel file /tmp/remotefs.out)
+            // scrive solo nel file /tmp/remotefs.out
             println!("Successo! Il client ora gira in background.");
             println!("Provo a montare il filesystem su {}", mountpoint);
             
             let mountpoint_ctrlc = mountpoint.clone();
 
-            // 2.2 Imposta l'handler per lo spegnimento pulito
+            // imposta l'handler per lo spegnimento pulito
             ctrlc::set_handler(move || {
-                // Questa riga andrà nei log del demone
                 println!("\nRicevuto segnale di stop! Smonto il filesystem (lazy)...");
                 thread::sleep(Duration::from_millis(50));
                 let _ = Command::new("fusermount").arg("-uz").arg(&mountpoint_ctrlc).status();
             }).expect("Errore impostando handler Ctrl+C");
 
-            // 2.3 Montaggio del Filesystem
+            // montaggio del Filesystem
             let options = vec![MountOption::FSName("remotefs".to_string()), MountOption::AutoUnmount, MountOption::DefaultPermissions];
             let fs = RemoteFS::new("http://10.160.156.251:8080");
             
-            // Questo blocca il demone finché non viene smontato
+            // questo blocca il demone finché non viene smontato
             fuser::mount2(fs, &mountpoint, &options).unwrap();
             
-            // Log finale dopo lo smontaggio
+            // log finale dopo lo smontaggio
             println!("Filesystem smontato correttamente");
 
             // --- FINE ESECUZIONE DEL PROCESSO DEMONE ---
         },
         Err(e) => {
-            // Esecuzione fallita nel processo padre (scrive sul terminale)
             eprintln!("Errore critico durante la daemonizzazione: {}", e);
             return;
         },

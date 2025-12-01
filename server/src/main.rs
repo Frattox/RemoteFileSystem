@@ -1,15 +1,13 @@
 use tiny_http::{Server, Response, Method, Header, Request};
 use std::path::{Path, PathBuf};
-use std::fs::{self, File, OpenOptions, Permissions}; // Aggiunto Permissions qui
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, MetadataExt, PermissionsExt}; 
 use std::time::{SystemTime, UNIX_EPOCH, Duration};
 use serde::{Deserialize, Serialize};
 use serde_json; 
 extern crate filetime; 
-use filetime::FileTime; // Importiamo FileTime per usarlo in setattr
-
-// --- STRUTTURE METADATI ---
+use filetime::FileTime;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct FileMeta {
@@ -21,30 +19,27 @@ struct FileMeta {
     gid: u32,
 }
 
-// Struct per ricevere le modifiche agli attributi (da setattr del client)
+// struct per ricevere le modifiche agli attributi (da setattr del client)
 #[derive(Debug, Deserialize)]
 struct SetAttrRequest {
     mode: Option<u32>,
     mtime_secs: Option<u64>,
-    atime_secs: Option<u64>, // Aggiunto supporto anche per atime se il client lo manda
+    atime_secs: Option<u64>,
 }
 
 impl FileMeta {
-    // CORREZIONE IMPORTANTE: Il tipo deve essere &fs::Metadata (la struct), 
-    // non MetadataExt (il trait).
     fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        
         let mtime_secs = metadata.modified()
             .unwrap_or(SystemTime::now())
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-
+            
         FileMeta {
             kind: if metadata.is_dir() { "dir".to_string() } else { "file".to_string() },
             size: metadata.len(),
             mtime_secs,
-            permissions: metadata.mode(), // Funziona grazie al trait MetadataExt importato
+            permissions: metadata.mode(),
             uid: metadata.uid(),
             gid: metadata.gid(),
         }
@@ -52,8 +47,6 @@ impl FileMeta {
 }
 
 const STORAGE_ROOT: &str = "./remote_storage";
-
-// --- FUNZIONI UTILITY ---
 
 fn get_real_path(url_path: &str) -> PathBuf {
     let clean_path = url_path.trim_matches('/');
@@ -95,7 +88,6 @@ fn main() {
     //let _ = fs::remove_dir_all(STORAGE_ROOT);
     fs::create_dir_all(STORAGE_ROOT).expect("Errore creando la root di storage.");
     
-    // Inizializzazione: Fissa un mtime nel passato per verificare che non sia "now()"
     let file1_path = get_real_path("file1.txt");
     let _ = fs::write(&file1_path, "Contenuto iniziale 1\n");
     
@@ -116,7 +108,7 @@ fn main() {
         let path_with_query = parts.next().unwrap_or("");
         let path = path_with_query.split('?').next().unwrap_or(path_with_query);
 
-        // --- GET /attr/<path> (Legge i metadati reali) ---
+        // GET /attr/<path> legge i metadati
         if *method == Method::Get && operation == "attr" {
             let real_path = get_real_path(path);
             match fs::metadata(&real_path) {
@@ -130,7 +122,7 @@ fn main() {
             }
         }
         
-        // --- POST /setattr/<path> (Scrive i metadati reali) ---
+        // POST /setattr/<path> scrive i metadati
         else if *method == Method::Post && operation == "setattr" {
             let real_path = get_real_path(path);
             
@@ -148,22 +140,21 @@ fn main() {
                 }
             };
 
-            // 1. Imposta i permessi (mode)
+            // imposta i permessi (mode)
             if let Some(mode) = req_data.mode {
-                // Permissions::from_mode disponibile grazie a PermissionsExt
                 if let Err(_) = fs::set_permissions(&real_path, Permissions::from_mode(mode)) {
                     respond_error(request, 500, "Failed to set permissions");
                     continue;
                 }
             }
             
-            // 2. Imposta mtime (Modifica)
+            // imposta mtime (modifica)
             if let Some(mtime_secs) = req_data.mtime_secs {
                 let mtime = UNIX_EPOCH + Duration::from_secs(mtime_secs);
                 let _ = filetime::set_file_mtime(&real_path, FileTime::from_system_time(mtime));
             }
 
-            // 3. Imposta atime (Accesso) - Opzionale ma utile
+            // imposta atime (accesso)
             if let Some(atime_secs) = req_data.atime_secs {
                 let atime = UNIX_EPOCH + Duration::from_secs(atime_secs);
                 let _ = filetime::set_file_atime(&real_path, FileTime::from_system_time(atime));
@@ -172,7 +163,7 @@ fn main() {
             let _ = request.respond(Response::from_string("OK").with_status_code(200));
         }
 
-        // --- GET /list/<path> ---
+        // GET /list/<path>
         else if *method == Method::Get && operation == "list" {
             let real_path = get_real_path(path);
             let mut list: Vec<String> = Vec::new();
@@ -187,7 +178,7 @@ fn main() {
             }
         }
         
-        // --- HEAD /files/<path> ---
+        // HEAD /files/<path>
         else if *method == Method::Head && operation == "files" {
             let real_path = get_real_path(path);
             if let Ok(metadata) = fs::metadata(&real_path) {
@@ -203,7 +194,7 @@ fn main() {
             }
         }
 
-        // --- GET /files/<path> (READ) ---
+        // GET /files/<path> read con supporto Range
         else if *method == Method::Get && operation == "files" {
             let real_path = get_real_path(path);
             let metadata = match fs::metadata(&real_path) { Ok(m) => m, Err(_) => { respond_error(request, 404, "File not found"); continue; } };
@@ -257,7 +248,7 @@ fn main() {
             let _ = request.respond(response);
         }
 
-        // --- PUT /files/<path> (WRITE/TRUNCATE) ---
+        // PUT /files/<path> WRITE/TRUNCATE
         else if *method == Method::Put && operation == "files" {
             let real_path = get_real_path(path);
             let offset = extract_offset(&path_with_query);
@@ -268,7 +259,7 @@ fn main() {
                 continue;
             }
 
-            // Gestione Truncate/Set_len
+            // gestione truncate/set_len
             if content_bytes.is_empty() {
                  let mut file = match OpenOptions::new().write(true).create(true).open(&real_path) {
                     Ok(f) => f,
@@ -284,7 +275,7 @@ fn main() {
                 continue;
             }
             
-            // Logica di scrittura a offset
+            // logica di scrittura a offset
             let file = match OpenOptions::new().write(true).create(true).open(&real_path) {
                 Ok(f) => f,
                 Err(_) => { respond_error(request, 500, "Failed to open file"); continue; }
@@ -306,7 +297,7 @@ fn main() {
             }
         }
 
-        // --- DELETE /files/<path> ---
+        // DELETE /files/<path>
         else if *method == Method::Delete && operation == "files" {
             let real_path = get_real_path(path);
             
@@ -326,7 +317,7 @@ fn main() {
             }
         }
 
-        // --- POST /mkdir/<path> ---
+        // POST /mkdir/<path>
         else if *method == Method::Post && operation == "mkdir" {
             let real_path = get_real_path(path);
             
@@ -341,7 +332,7 @@ fn main() {
             }
         }
 
-        // --- POST /rename/<old>/<new> ---
+        // POST /rename/<old>/<new>
         else if *method == Method::Post && operation == "rename" {
             let mut paths = path.splitn(2, '/');
             let old_path_str = paths.next().unwrap_or("");
@@ -360,7 +351,7 @@ fn main() {
             }
         }
         
-        // --- Fallback ---
+        // fallback
         else {
             respond_error(request, 404, "Not Found");
         }
