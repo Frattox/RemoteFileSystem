@@ -511,7 +511,8 @@ fn main() {
 
             // montaggio del Filesystem
             let options = vec![MountOption::FSName("remotefs".to_string()), MountOption::AutoUnmount, MountOption::DefaultPermissions];
-            let fs = RemoteFS::new("http://10.160.156.251:8080");
+            //let fs = RemoteFS::new("http://10.160.156.251:8080");
+            let fs = RemoteFS::new("http://localhost:8080");
             
             // questo blocca il demone finché non viene smontato
             fuser::mount2(fs, &mountpoint, &options).unwrap();
