@@ -90,7 +90,7 @@ fn handle_client(mut request: Request) {
     let method = request.method();
     
     // Log nel thread corrente
-    println!("[Thread {:?}] Received: {} {}", thread::current().id(), method, url);
+    println!("Received: {} {}", method, url);
     
     let mut parts = url.strip_prefix('/').unwrap_or("").splitn(2, '/');
     let operation = parts.next().unwrap_or("");
