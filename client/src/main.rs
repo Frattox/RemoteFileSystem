@@ -179,6 +179,7 @@ impl RemoteFS {
 }
 
 impl Filesystem for RemoteFS {
+
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         let ttl = Duration::new(10, 0); 
         let path = match self.get_path_by_ino(ino).map(|p| p.to_path_buf()) {
@@ -239,7 +240,7 @@ impl Filesystem for RemoteFS {
         }
         reply.ok();
     }
-    
+
     fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyData) {
         let path = match self.get_path_by_ino(ino) {
             Some(p) => p.to_string_lossy().to_string(),
@@ -516,9 +517,6 @@ fn main() {
             
             // questo blocca il demone finché non viene smontato
             fuser::mount2(fs, &mountpoint, &options).unwrap();
-            
-            // log finale dopo lo smontaggio
-            println!("Filesystem smontato correttamente");
 
             // --- FINE ESECUZIONE DEL PROCESSO DEMONE ---
         },
